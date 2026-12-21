@@ -1,111 +1,173 @@
+// Package utils holds helpers used by the Ramzinex client.
 package utils
 
 import (
+	"encoding"
 	"fmt"
 	"net/url"
 	"reflect"
 	"strconv"
+	"strings"
+	"sync"
 )
 
-// StructToURLParams converts a struct to a URL-encoded query string.
-//
-// This function uses the `json` struct tags as parameter keys and excludes
-// fields with empty or zero values. It supports various data types, including
-// slices, arrays, integers, floats, booleans, and strings.
-//
-// Supported Behavior:
-//   - Fields with `json` tags are used as keys. Fields without tags or with
-//     `json:"-"` are ignored.
-//   - Zero values (e.g., empty strings, 0 for integers, 0.0 for floats) are omitted.
-//   - Slices and arrays are converted to multiple key-value pairs.
-//
-// Parameters:
-//   - inputStruct: The input struct to be converted into URL parameters. It
-//     must be of kind `struct`.
-//
-// Returns:
-//   - A URL-encoded query string as a `string`.
-//   - An `error` if the input is not a struct or if any other issue occurs.
-//
-// Example:
-//
-//	type MyStruct struct {
-//	    Name    string   `json:"name"`
-//	    Age     int      `json:"age"`
-//	    Tags    []string `json:"tags"`
-//	    IsAdmin bool     `json:"is_admin"`
-//	}
-//
-//	data := MyStruct{
-//	    Name:    "John",
-//	    Age:     30,
-//	    Tags:    []string{"golang", "developer"},
-//	    IsAdmin: true,
-//	}
-//
-//	query, err := StructToURLParams(data)
-//	if err != nil {
-//	    log.Fatal(err)
-//	}
-//	fmt.Println(query)
-//	// Output: name=John&age=30&tags=golang&tags=developer&is_admin=true
-//
-// Limitations:
-//   - Only fields with `json` tags are considered.
-//   - Non-struct input will result in an error.
-func StructToURLParams(inputStruct interface{}) (string, error) {
-	values := url.Values{}
+// field is one query parameter of a struct type. index is the path used by
+// reflect.Value.FieldByIndexErr, so fields of embedded structs are included.
+type field struct {
+	name  string
+	index []int
+}
 
-	// Get the type and value of the input struct
-	v := reflect.ValueOf(inputStruct)
-	t := reflect.TypeOf(inputStruct)
+// fieldCache maps a reflect.Type to its []field.
+var fieldCache sync.Map
 
-	// Ensure the input is a struct
-	if t.Kind() != reflect.Struct {
-		return "", fmt.Errorf("input must be a struct")
+var textMarshalerType = reflect.TypeFor[encoding.TextMarshaler]()
+
+// StructToURLParams encodes a struct, a map with string keys, or a pointer to
+// either as a URL query string. A nil input gives an empty string.
+//
+// Struct fields use the name in their json tag; fields without a tag or tagged
+// "-" are skipped, and embedded structs are flattened. Zero values and nil
+// pointers are left out, so use a pointer to send a zero value such as false.
+// Slices and arrays repeat the key once per element.
+func StructToURLParams(input any) (string, error) {
+	v := reflect.ValueOf(input)
+	for v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface {
+		if v.IsNil() {
+			return "", nil
+		}
+		v = v.Elem()
 	}
 
-	// Iterate through the struct fields
-	for i := 0; i < v.NumField(); i++ {
-		field := t.Field(i)
-		value := v.Field(i)
-
-		// Use the "json" tag if available; otherwise, use the field name
-		key := field.Tag.Get("json")
-		if key == "" || key == "-" {
-			continue // Skip fields without a "json" tag or explicitly ignored
+	values := url.Values{}
+	switch v.Kind() {
+	case reflect.Invalid:
+		return "", nil
+	case reflect.Struct:
+		for _, f := range fieldsOf(v.Type()) {
+			fv, err := v.FieldByIndexErr(f.index)
+			if err != nil || fv.IsZero() {
+				continue // Zero value, or a field of a nil embedded pointer.
+			}
+			if err := add(values, f.name, fv); err != nil {
+				return "", err
+			}
 		}
+	case reflect.Map:
+		if v.Type().Key().Kind() != reflect.String {
+			return "", fmt.Errorf("map keys must be strings, got %s", v.Type().Key())
+		}
+		for it := v.MapRange(); it.Next(); {
+			if err := add(values, it.Key().String(), it.Value()); err != nil {
+				return "", err
+			}
+		}
+	default:
+		return "", fmt.Errorf("input must be a struct or a map, got %s", v.Type())
+	}
+	return values.Encode(), nil
+}
 
-		// Skip zero values
-		if !value.IsValid() || value.IsZero() {
+// add appends the value v under key, repeating the key for slices.
+func add(values url.Values, key string, v reflect.Value) error {
+	for v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface {
+		if v.IsNil() {
+			return nil
+		}
+		if v.Type().Implements(textMarshalerType) {
+			break
+		}
+		v = v.Elem()
+	}
+
+	if v.IsValid() && v.CanInterface() && v.Type().Implements(textMarshalerType) {
+		text, err := v.Interface().(encoding.TextMarshaler).MarshalText()
+		if err != nil {
+			return fmt.Errorf("parameter %q: %w", key, err)
+		}
+		values.Add(key, string(text))
+		return nil
+	}
+
+	switch v.Kind() {
+	case reflect.Slice, reflect.Array:
+		for i := range v.Len() {
+			if err := add(values, key, v.Index(i)); err != nil {
+				return err
+			}
+		}
+	case reflect.String:
+		values.Add(key, v.String())
+	case reflect.Bool:
+		values.Add(key, strconv.FormatBool(v.Bool()))
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		values.Add(key, strconv.FormatInt(v.Int(), 10))
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		values.Add(key, strconv.FormatUint(v.Uint(), 10))
+	case reflect.Float32, reflect.Float64:
+		values.Add(key, strconv.FormatFloat(v.Float(), 'f', -1, v.Type().Bits()))
+	default:
+		return fmt.Errorf("parameter %q: unsupported type %s", key, v.Type())
+	}
+	return nil
+}
+
+// fieldsOf returns the query parameters of the struct type t, cached per type.
+func fieldsOf(t reflect.Type) []field {
+	if cached, ok := fieldCache.Load(t); ok {
+		return cached.([]field)
+	}
+	cached, _ := fieldCache.LoadOrStore(t, collect(t, nil, map[string]bool{}, map[reflect.Type]bool{}))
+	return cached.([]field)
+}
+
+// collect lists the direct fields of t before those of its embedded structs,
+// so an outer field hides an embedded one with the same name.
+func collect(t reflect.Type, prefix []int, names map[string]bool, visited map[reflect.Type]bool) []field {
+	if visited[t] {
+		return nil
+	}
+	visited[t] = true
+
+	var fields []field
+	var embedded []reflect.StructField
+	for i := range t.NumField() {
+		sf := t.Field(i)
+		tag, tagged := sf.Tag.Lookup("json")
+		name, _, _ := strings.Cut(tag, ",")
+
+		if sf.Anonymous && name == "" && structType(sf.Type) != nil {
+			embedded = append(embedded, sf)
 			continue
 		}
-
-		// Handle different kinds of fields
-		switch value.Kind() {
-		case reflect.Slice, reflect.Array:
-			if value.Len() > 0 { // Only add non-empty slices/arrays
-				for j := 0; j < value.Len(); j++ {
-					values.Add(key, fmt.Sprintf("%v", value.Index(j).Interface()))
-				}
-			}
-		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-			if value.Int() != 0 { // Skip zero values
-				values.Add(key, strconv.FormatInt(value.Int(), 10))
-			}
-		case reflect.Float32, reflect.Float64:
-			if value.Float() != 0 { // Skip zero values
-				values.Add(key, strconv.FormatFloat(value.Float(), 'f', -1, 64))
-			}
-		case reflect.Bool:
-			values.Add(key, strconv.FormatBool(value.Bool())) // Always add booleans
-		default:
-			if value.String() != "" { // Skip empty strings
-				values.Add(key, fmt.Sprintf("%v", value.Interface()))
-			}
+		if !sf.IsExported() || !tagged || tag == "-" {
+			continue
+		}
+		if name == "" {
+			name = sf.Name
+		}
+		if !names[name] {
+			names[name] = true
+			fields = append(fields, field{name: name, index: join(prefix, i)})
 		}
 	}
+	for _, sf := range embedded {
+		fields = append(fields, collect(structType(sf.Type), join(prefix, sf.Index[0]), names, visited)...)
+	}
+	return fields
+}
 
-	// Encode and return the URL parameters
-	return values.Encode(), nil
+// structType returns t, or the type t points to, if it is a struct, else nil.
+func structType(t reflect.Type) reflect.Type {
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t.Kind() != reflect.Struct {
+		return nil
+	}
+	return t
+}
+
+func join(prefix []int, i int) []int {
+	return append(append(make([]int, 0, len(prefix)+1), prefix...), i)
 }
