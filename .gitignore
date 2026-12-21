@@ -1,0 +1,14 @@
+# Local files
+*.env
+.env*
+.idea/
+.vscode/
+.DS_Store
+git-diff.txt
+
+# Build and test output
+build/
+dist/
+*.test
+*.out
+*.prof
