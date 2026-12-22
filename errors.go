@@ -41,7 +41,7 @@ type APIError struct {
 	StatusCode int    // HTTP status.
 	Code       string // The "status" field of the body, such as "-9". Empty if absent.
 	Message    string // English if available, else Persian, else the HTTP status text.
-	Body       []byte // Response body, cut to 4 KiB.
+	Body       []byte // Response body, cut to 4 KiB. Nil if the request was for a token.
 }
 
 func (e *APIError) Error() string {
@@ -69,7 +69,7 @@ func (e *APIError) Is(target error) bool {
 type DecodeError struct {
 	StatusCode int    // HTTP status.
 	Code       string // The "status" field of the body, "0" for success. Empty if unreadable.
-	Body       []byte // Response body, cut to 4 KiB.
+	Body       []byte // Response body, cut to 4 KiB. Nil if the request was for a token.
 	Err        error
 }
 
@@ -112,6 +112,10 @@ func refused(err error) bool {
 	if !errors.As(err, &e) {
 		return false
 	}
+	code, _ := strconv.Atoi(e.Code)
+	if e.Code != "" && (code == 0 || code >= 200 && code <= 299) {
+		return false // The body reports a success.
+	}
 	if e.StatusCode == http.StatusUnauthorized {
 		return true
 	}
@@ -119,14 +123,13 @@ func refused(err error) bool {
 	if errors.As(err, &netErr) { // The reply broke off.
 		return false
 	}
-	code, _ := strconv.Atoi(e.Code)
 	switch {
 	case e.StatusCode == http.StatusRequestTimeout || code == http.StatusRequestTimeout:
 		return false
 	case e.StatusCode >= 200 && e.StatusCode <= 299:
 		return code < 0 // The documented failures.
 	case e.StatusCode >= 400 && e.StatusCode <= 499:
-		return e.Code != "0" && code < 500
+		return code < 500
 	}
 	return false
 }

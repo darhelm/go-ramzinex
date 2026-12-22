@@ -136,6 +136,12 @@ func TestWriteOutcome(t *testing.T) {
 		{"504 inside 400", reply(400, `{"status":504}`), true, 400, 0},
 		{"408 inside 400", reply(400, `{"status":408}`), true, 400, 0},
 		{"400 with a success", reply(400, `{"status":0}`), true, 400, 0},
+		{"400 with HTTP 200", reply(400, `{"status":200}`), true, 400, 0},
+		{"400 with HTTP 299", reply(400, `{"status":"299"}`), true, 400, 0},
+		{"401 with a success", reply(401, `{"status":0}`), true, 401, 0},
+		{"401 with HTTP 201", reply(401, `{"status":201}`), true, 401, 0},
+		{"401 with an ID", reply(401, `{"status":0,"data":{"order_id":5}}`), true, 401, 5},
+		{"429 with a success", reply(429, `{"status":0}`), true, 429, 0},
 		{"connection lost", lost, true, 0, 0},
 		{"broken off", broken(200, `{"sta`), true, 200, 0},
 		{"refusal broken off", broken(400, `{"status":-9,`), true, 400, 0},
@@ -213,6 +219,7 @@ func TestCancelAllOrdersOutcome(t *testing.T) {
 		{403, `{"status":-1}`, false},
 		{429, ``, false},
 		{403, `{"status":0}`, true}, // It contradicts itself.
+		{401, `{"status":200}`, true},
 	} {
 		c, _ := newClient(t, reply(tt.status, tt.body))
 		err := c.CancelAllOrders(t.Context())
