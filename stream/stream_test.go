@@ -1036,6 +1036,7 @@ func TestCloseDuringSubscribe(t *testing.T) {
 	}
 	for round := range 50 {
 		var c *Client
+		var once sync.Once
 		more := func(id int64) {
 			sub, err := c.SubscribeTrades(id, func([]ramzinex.Trade) {})
 			if err != nil && !errors.Is(err, ErrClosed) {
@@ -1048,7 +1049,7 @@ func TestCloseDuringSubscribe(t *testing.T) {
 		c, err := New(Options{
 			URL: s.url(), Dial: dialLoopback,
 			OnConnect: func() { more(100) },
-			OnError:   func(error) { more(101) }, // Trades cannot be read from a book.
+			OnError:   func(error) { once.Do(func() { more(101) }) }, // Trades cannot be read from a book.
 		})
 		if err != nil {
 			t.Fatal(err)

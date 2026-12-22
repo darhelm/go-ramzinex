@@ -234,10 +234,10 @@ func (c *Client) Connect(ctx context.Context) error {
 // it returns, but one that is running may still finish. It may be called from a
 // handler, and more than once.
 func (c *Client) Close() {
+	c.queue.close() // First, because another Close may still be at work.
 	if !c.setState(closed, nil) {
 		return
 	}
-	c.queue.close()
 	c.stop()
 	c.conn().Close()
 }

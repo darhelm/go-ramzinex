@@ -53,9 +53,16 @@ func (q *queue) add(c call) {
 func (q *queue) dropped(c call) bool { return q.closed || c.sub != nil && c.sub.ended }
 
 func (q *queue) run() {
+	done := false
+	defer func() {
+		if !done { // A callback ended the goroutine with runtime.Goexit.
+			go q.run()
+		}
+	}()
 	for {
 		c, ok := q.next()
 		if !ok {
+			done = true
 			return
 		}
 		c.f()

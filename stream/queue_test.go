@@ -1,6 +1,7 @@
 package stream
 
 import (
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -247,5 +248,25 @@ func TestNothingStartsAfterEnd(t *testing.T) {
 		for len(s.commands) > 0 {
 			<-s.commands
 		}
+	}
+}
+
+// A handler can end its goroutine, for example with t.Fatal.
+func TestHandlerThatEndsItsGoroutine(t *testing.T) {
+	q, done := newQueue(), make(chan struct{})
+	q.add(call{f: runtime.Goexit})
+	q.add(call{f: func() { close(done) }})
+	receive(t, done, "next call")
+}
+
+// Close ends the queue even if another Close is still at work.
+func TestSecondClose(t *testing.T) {
+	c, _ := newClient(t, "ws://127.0.0.1:1")
+	c.setState(closed, nil) // The other one is here.
+	c.Close()
+	c.queue.mu.Lock()
+	defer c.queue.mu.Unlock()
+	if !c.queue.closed {
+		t.Error("handlers can start after Close has returned")
 	}
 }
