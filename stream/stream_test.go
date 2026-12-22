@@ -388,6 +388,16 @@ func TestNoRestartAfterUnsubscribe(t *testing.T) {
 	none(t, e.errors, "error")
 }
 
+func TestRestartFails(t *testing.T) {
+	c, e := newClient(t, "ws://127.0.0.1:1")
+	sub := must(t)(c.SubscribeOrderBook(11, func(ramzinex.OrderBook) {}))
+	c.conn().Close()
+	sub.restart(func([]byte) {})
+	if err := receive(t, e.errors, "error"); !strings.Contains(err.Error(), "orderbook:11") {
+		t.Errorf("got %v", err)
+	}
+}
+
 // The user may give up while the subscription starts anew.
 func TestUnsubscribeDuringUnrecoverablePosition(t *testing.T) {
 	s := newServer(t)
@@ -773,7 +783,7 @@ func TestHangUpCallbacks(t *testing.T) {
 	// While a handler runs, the report waits, and Close drops it.
 	c, e := newClient(t, s.url())
 	inHandler, release := make(chan struct{}), make(chan struct{})
-	go c.call(func() { close(inHandler); <-release })
+	c.queue.add(call{f: func() { close(inHandler); <-release }})
 	receive(t, inHandler, "handler")
 	go func() { _ = c.Connect(t.Context()) }()
 	time.Sleep(500 * time.Millisecond)
@@ -1442,7 +1452,7 @@ func connectionGoroutines() int {
 	buf := make([]byte, 1<<20)
 	n := 0
 	for g := range strings.SplitSeq(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
-		if strings.Contains(g, "centrifuge-go") {
+		if strings.Contains(g, "centrifuge-go") || strings.Contains(g, "(*queue).run") {
 			n++
 		}
 	}

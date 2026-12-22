@@ -3,9 +3,14 @@
 // Create a client with [New], subscribe, then call [Client.Connect]. A lost
 // connection is restored with a growing delay, and all subscriptions with it.
 //
-// Handlers and callbacks run one at a time, in the order of the messages. While
-// one runs, nothing else is read, not even the server's pings, so hand longer
-// work to another goroutine. A handler must not call [Client.Connect]. A handler
+// The client stops for good if the server forbids another attempt or breaks the
+// protocol. [Options.OnDisconnect] then gets a [Disconnect] with Reconnecting set
+// to false, and nothing arrives until Connect is called again.
+//
+// Handlers and callbacks run one at a time, in the order of the messages, and may
+// call all methods. A slow one does not disturb the connection, but delays the
+// others, and messages get old while they wait. If 10,000 messages wait, nothing
+// is read until there is room, and the server may end the connection. A handler
 // that panics ends the program, like any goroutine: recover inside it if it may.
 //
 // https://docs.ramzinex.ir/
@@ -59,7 +64,8 @@ type Options struct {
 	OnConnect func()
 
 	// OnDisconnect is called when an established connection is lost, or when the
-	// client gives up. Updates may be missed until the next OnConnect.
+	// client stops for good: then Reconnecting is false, and nothing arrives until
+	// Connect is called again. Updates may be missed until the next OnConnect.
 	OnDisconnect func(Disconnect)
 
 	// OnError is called for failed connection attempts, for messages that
@@ -77,7 +83,7 @@ type Options struct {
 type Disconnect struct {
 	Code         int // The WebSocket close code, or a small number for a local cause.
 	Reason       string
-	Reconnecting bool // False if the client gave up. Connect starts over.
+	Reconnecting bool // False if the client has stopped for good. Connect starts it again.
 }
 
 // Client is a WebSocket connection with its subscriptions. It is safe for
@@ -87,11 +93,8 @@ type Client struct {
 	opts func() *Options
 	conn func() *centrifuge.Client
 
-	stop context.CancelFunc // Ends a connection attempt.
-
-	// handling is held while a handler or callback runs. The library calls from
-	// one goroutine, but dial from another.
-	handling sync.Mutex
+	stop  context.CancelFunc // Ends a connection attempt.
+	queue *queue             // Of all handlers and callbacks.
 
 	mu      sync.Mutex
 	state   state
@@ -121,7 +124,7 @@ func New(opts Options) (*Client, error) {
 		return nil, errors.New("ramzinex: URL must be a ws or wss URL without a query, fragment or comma")
 	}
 	life, stop := context.WithCancel(context.Background())
-	c := &Client{opts: func() *Options { return &opts }, stop: stop, changed: make(chan struct{})}
+	c := &Client{opts: func() *Options { return &opts }, stop: stop, queue: newQueue(), changed: make(chan struct{})}
 	config := centrifuge.Config{
 		Name:             "go-ramzinex",
 		Version:          ramzinex.Version,
@@ -136,7 +139,7 @@ func New(opts Options) (*Client, error) {
 	conn.OnConnected(func(centrifuge.ConnectedEvent) {
 		c.setState(connected, nil)
 		if opts.OnConnect != nil {
-			c.call(opts.OnConnect)
+			c.queue.add(call{f: opts.OnConnect})
 		}
 	})
 	conn.OnConnecting(func(e centrifuge.ConnectingEvent) {
@@ -192,7 +195,7 @@ func (c *Client) dial(life context.Context) func(context.Context, string, string
 
 // Connect connects and waits until that has succeeded. If ctx ends first,
 // Connect returns an error but the client keeps trying until [Client.Close], and
-// calling Connect again waits again.
+// calling Connect again waits again. OnConnect may run after Connect returns.
 func (c *Client) Connect(ctx context.Context) error {
 	c.mu.Lock()
 	if c.state == idle {
@@ -234,9 +237,9 @@ func (c *Client) Close() {
 	if !c.setState(closed, nil) {
 		return
 	}
+	c.queue.close()
 	c.stop()
-	_ = c.conn().Disconnect()
-	go c.conn().Close() // It waits for a running handler.
+	c.conn().Close()
 }
 
 // setState reports whether the state was set. A closed client stays closed.
@@ -261,18 +264,9 @@ func (c *Client) is(s state) bool {
 	return c.state == s
 }
 
-// call runs a handler or callback unless the client is closed.
-func (c *Client) call(f func()) {
-	c.handling.Lock()
-	defer c.handling.Unlock()
-	if !c.is(closed) {
-		f()
-	}
-}
-
 func (c *Client) disconnected(d Disconnect) {
 	if f := c.opts().OnDisconnect; f != nil {
-		c.call(func() { f(d) })
+		c.queue.add(call{f: func() { f(d) }})
 	}
 }
 
@@ -281,11 +275,14 @@ func (c *Client) connectionError(err error) {
 	c.mu.Lock()
 	c.lastErr, c.pending = err, nil
 	c.mu.Unlock()
-	c.fail(err)
+	c.queue.add(c.failure(err))
 }
 
-func (c *Client) fail(err error) {
-	if f := c.opts().OnError; f != nil {
-		c.call(func() { f(fmt.Errorf("ramzinex: %w", err)) })
-	}
+// failure returns the call that reports err.
+func (c *Client) failure(err error) call {
+	return call{f: func() {
+		if f := c.opts().OnError; f != nil {
+			f(fmt.Errorf("ramzinex: %w", err))
+		}
+	}}
 }

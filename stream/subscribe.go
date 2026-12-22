@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-	"sync/atomic"
 
 	"github.com/centrifugal/centrifuge-go"
 
@@ -17,10 +16,10 @@ import (
 type Subscription struct {
 	client  *Client
 	channel string
-	ended   atomic.Bool
+	ended   bool // Unsubscribe was called. Guarded by the mutex of the queue.
 
 	mu  sync.Mutex
-	sub *centrifuge.Subscription // Replaced if the server refuses every position.
+	sub *centrifuge.Subscription // Nil after the end. Replaced if the server refuses every position.
 }
 
 // SubscribeOrderBook calls handler with the whole order book of a market, up to
@@ -80,14 +79,12 @@ func subscribe[T any](c *Client, kind string, pairID int64, handler func(T), dec
 	receive := func(data []byte) {
 		value, err := decode(data)
 		if err != nil {
-			s.fail(fmt.Errorf("cannot read message: %w", err))
+			failure := s.failure(fmt.Errorf("cannot read message: %w", err))
+			failure.message = true
+			c.queue.add(failure)
 			return
 		}
-		c.call(func() {
-			if !s.ended.Load() {
-				handler(value)
-			}
-		})
+		c.queue.add(call{f: func() { handler(value) }, sub: s, message: true})
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -116,7 +113,8 @@ func (s *Subscription) start(receive func(data []byte), latest bool) error {
 			return centrifuge.StreamPosition{}, nil
 		}
 	}
-	sub, err := s.client.conn().NewSubscription(s.channel, config)
+	c := s.client
+	sub, err := c.conn().NewSubscription(s.channel, config)
 	if err != nil {
 		return fmt.Errorf("ramzinex: subscribe to %s: %w", s.channel, err)
 	}
@@ -133,7 +131,7 @@ func (s *Subscription) start(receive func(data []byte), latest bool) error {
 			lost = true
 		}
 		if lost {
-			s.fail(ErrMessagesLost)
+			c.queue.add(s.failure(ErrMessagesLost))
 		}
 		lost, refusal, last = false, nil, e.StreamPosition
 	})
@@ -145,20 +143,19 @@ func (s *Subscription) start(receive func(data []byte), latest bool) error {
 	})
 	sub.OnError(func(e centrifuge.SubscriptionErrorEvent) {
 		_ = errors.As(e.Error, &refusal)
-		s.fail(e.Error)
+		c.queue.add(s.failure(e.Error))
 	})
 	sub.OnUnsubscribed(func(e centrifuge.UnsubscribedEvent) {
 		s.mu.Lock()
-		replaced := s.sub != sub
-		s.mu.Unlock()
-		if replaced {
-			return
+		defer s.mu.Unlock()
+		if s.sub != sub {
+			return // Ended by Unsubscribe, or replaced.
 		}
 		// A final refusal ends the subscription too, but was reported already.
 		if refusal == nil || refusal.Code != e.Code || refusal.Message != e.Reason {
-			s.fail(fmt.Errorf("subscription ended by the server: %s (code %d)", e.Reason, e.Code))
+			c.queue.add(s.failure(fmt.Errorf("subscription ended by the server: %s (code %d)", e.Reason, e.Code)))
 		}
-		s.Unsubscribe()
+		s.remove()
 	})
 	if err := sub.Subscribe(); err != nil {
 		return ErrClosed // Close was called meanwhile.
@@ -169,36 +166,38 @@ func (s *Subscription) start(receive func(data []byte), latest bool) error {
 // restart replaces the subscription by one that does not ask for old messages.
 func (s *Subscription) restart(receive func(data []byte)) {
 	s.mu.Lock()
-	if s.ended.Load() {
-		s.mu.Unlock()
-		return
+	defer s.mu.Unlock()
+	if s.sub == nil {
+		return // It has ended.
 	}
 	s.remove()
-	err := s.start(receive, false)
-	s.mu.Unlock()
-	if err != nil {
-		s.fail(err)
-		s.ended.Store(true)
+	if err := s.start(receive, false); err != nil {
+		s.client.queue.add(s.failure(err))
 	}
 }
 
-func (s *Subscription) fail(err error) {
-	if !s.ended.Load() {
-		s.client.fail(fmt.Errorf("%s: %w", s.channel, err))
-	}
+// failure returns the call that reports err.
+func (s *Subscription) failure(err error) call {
+	c := s.client.failure(fmt.Errorf("%s: %w", s.channel, err))
+	c.sub = s
+	return c
 }
 
 // Unsubscribe ends the subscription. The handler is not started after it
 // returns, but one that is running may still finish. It may be called from a
 // handler, and more than once.
 func (s *Subscription) Unsubscribe() {
-	s.ended.Store(true)
+	s.client.queue.end(s)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.remove()
 }
 
+// remove frees the channel. s.mu must be held.
 func (s *Subscription) remove() {
-	_ = s.sub.Unsubscribe() // Fails only if the client is closed.
-	_ = s.client.conn().RemoveSubscription(s.sub)
+	if s.sub != nil {
+		_ = s.sub.Unsubscribe() // Fails only if the client is closed.
+		_ = s.client.conn().RemoveSubscription(s.sub)
+		s.sub = nil
+	}
 }
