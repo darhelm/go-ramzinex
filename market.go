@@ -21,6 +21,9 @@ type Text struct {
 }
 
 // Market is a trading pair. Other methods refer to it by ID.
+//
+// A market without IDs, precisions or Suspended is an error. Other fields that
+// the API does not send are empty or false.
 type Market struct {
 	ID             int64
 	Name           Text   // Such as "tether/rial".
@@ -59,7 +62,7 @@ type MarketProducts struct {
 type marketWire struct {
 	ID             int64  `json:"id"`
 	Name           Text   `json:"name"`
-	PricePrecision int    `json:"price_precision"`
+	PricePrecision *int   `json:"price_precision"`
 	Logo           string `json:"logo"`
 	Chart          struct {
 		Ramzinex  string `json:"ramzinex"`
@@ -79,7 +82,11 @@ type marketCurrencyWire struct {
 	ID           int64  `json:"id"`
 	Symbol       Text   `json:"symbol"`
 	StandardName string `json:"standard_name"`
-	Precision    int    `json:"precision"`
+	Precision    *int   `json:"precision"`
+}
+
+func (w marketCurrencyWire) currency() MarketCurrency {
+	return MarketCurrency{ID: w.ID, Symbol: w.Symbol, StandardName: w.StandardName, Precision: *w.Precision}
 }
 
 func (w marketWire) check() error {
@@ -88,6 +95,12 @@ func (w marketWire) check() error {
 	}
 	if w.Suspended == nil { // It must not look like a market that is open.
 		return fmt.Errorf("pair %d does not say whether it is suspended", w.ID)
+	}
+	if w.PricePrecision == nil || w.Base.Precision == nil || w.Quote.Precision == nil {
+		return fmt.Errorf("pair %d has no precision", w.ID)
+	}
+	if w.Base.ID == 0 || w.Quote.ID == 0 {
+		return fmt.Errorf("pair %d has no currency id", w.ID)
 	}
 	return nil
 }
@@ -100,9 +113,9 @@ func (w marketWire) market() Market {
 		SymbolIRT:      w.Chart.SymbolIRT,
 		Slug:           w.Slug,
 		Logo:           w.Logo,
-		PricePrecision: w.PricePrecision,
-		Base:           MarketCurrency(w.Base),
-		Quote:          MarketCurrency(w.Quote),
+		PricePrecision: *w.PricePrecision,
+		Base:           w.Base.currency(),
+		Quote:          w.Quote.currency(),
 		Suspended:      *w.Suspended,
 		P2PEnabled:     w.P2PEnabled,
 		DemoEnabled:    w.DemoEnabled,
@@ -186,11 +199,17 @@ func (c *Client) Market(ctx context.Context, pairID int64) (*Market, error) {
 	if err := c.do(ctx, r, &out); err != nil {
 		return nil, err
 	}
+	if id := out.Data.Pair.ID; id != pairID {
+		return nil, fmt.Errorf("ramzinex: asked for pair %d, got pair %d", pairID, id)
+	}
 	market := out.Data.Pair.market()
 	return &market, nil
 }
 
 // Currency is a currency listed on Ramzinex, which includes the rial.
+//
+// A currency without ID, Precision, DepositEnabled or WithdrawEnabled is an
+// error. Other fields that the API does not send are empty or false.
 type Currency struct {
 	ID               int64
 	Name             Text
@@ -235,15 +254,28 @@ type currencyWire struct {
 	Slug             string           `json:"slug"`
 	Logo             string           `json:"logo"`
 	Color            string           `json:"color"`
-	Precision        int              `json:"precision"`
+	Precision        *int             `json:"precision"`
 	PairIDs          []int64          `json:"related_pairs"`
 	RialPairID       int64            `json:"rial_related_pair"`
 	DefaultNetworkID int64            `json:"default_network_id"`
-	DepositEnabled   wire.Flag        `json:"deposit"`
-	WithdrawEnabled  wire.Flag        `json:"withdraw"`
+	DepositEnabled   *wire.Flag       `json:"deposit"`
+	WithdrawEnabled  *wire.Flag       `json:"withdraw"`
 	DemoEnabled      bool             `json:"demo_enabled"`
 	CurrencyBox      int              `json:"currency_box"`
 	Products         CurrencyProducts `json:"currency_hub"`
+}
+
+func (w currencyWire) check() error {
+	if w.ID == 0 {
+		return errors.New("currency has no id")
+	}
+	if w.Precision == nil {
+		return fmt.Errorf("currency %d has no precision", w.ID)
+	}
+	if w.DepositEnabled == nil || w.WithdrawEnabled == nil {
+		return fmt.Errorf("currency %d does not say whether it can be deposited and withdrawn", w.ID)
+	}
+	return nil
 }
 
 func (w currencyWire) currency() Currency {
@@ -255,12 +287,12 @@ func (w currencyWire) currency() Currency {
 		Slug:             w.Slug,
 		Logo:             w.Logo,
 		Color:            w.Color,
-		Precision:        w.Precision,
+		Precision:        *w.Precision,
 		PairIDs:          w.PairIDs,
 		RialPairID:       w.RialPairID,
 		DefaultNetworkID: w.DefaultNetworkID,
-		DepositEnabled:   bool(w.DepositEnabled),
-		WithdrawEnabled:  bool(w.WithdrawEnabled),
+		DepositEnabled:   bool(*w.DepositEnabled),
+		WithdrawEnabled:  bool(*w.WithdrawEnabled),
 		DemoEnabled:      w.DemoEnabled,
 		CurrencyBox:      w.CurrencyBox,
 		Products:         w.Products,
@@ -277,7 +309,15 @@ func (e *currenciesEnvelope) check() error {
 	if err := e.envelope.check(); err != nil {
 		return err
 	}
-	return checkList("currencies", e.Data.Currencies, func(w currencyWire) int64 { return w.ID })
+	if e.Data.Currencies == nil {
+		return errors.New("response has no currencies")
+	}
+	for _, w := range e.Data.Currencies {
+		if err := w.check(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type currencyEnvelope struct {
@@ -290,10 +330,7 @@ func (e *currencyEnvelope) check() error {
 	if err := e.envelope.check(); err != nil {
 		return err
 	}
-	if e.Data.Currency.ID == 0 {
-		return errors.New("response has no currency")
-	}
-	return nil
+	return e.Data.Currency.check()
 }
 
 // Currencies returns all currencies.
@@ -323,6 +360,9 @@ func (c *Client) Currency(ctx context.Context, currencyID int64) (*Currency, err
 	r := request{method: http.MethodGet, path: fmt.Sprintf("/v2.0/exchange/currencies/%d", currencyID), retry: true}
 	if err := c.do(ctx, r, &out); err != nil {
 		return nil, err
+	}
+	if id := out.Data.Currency.ID; id != currencyID {
+		return nil, fmt.Errorf("ramzinex: asked for currency %d, got currency %d", currencyID, id)
 	}
 	currency := out.Data.Currency.currency()
 	return &currency, nil
@@ -362,7 +402,7 @@ type booksWire map[int64]wire.Book
 func (w *booksWire) failed() bool { return false }
 
 func (w *booksWire) check() error {
-	if *w == nil {
+	if len(*w) == 0 {
 		return errors.New("response has no order books")
 	}
 	for id, book := range *w {

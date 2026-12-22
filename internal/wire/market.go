@@ -110,6 +110,9 @@ func (w *Trade) UnmarshalJSON(b []byte) error {
 	if err == nil {
 		err = Present("price", w.Price, "amount", w.Amount, "side", w.Side, "id", w.ID)
 	}
+	if err == nil && w.Side != "buy" && w.Side != "sell" {
+		err = fmt.Errorf("unknown side %.40q", w.Side)
+	}
 	if err == nil && w.Time.IsZero() {
 		err = errors.New("missing time")
 	}

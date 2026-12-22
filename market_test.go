@@ -2,6 +2,7 @@ package ramzinex
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -78,9 +79,57 @@ func TestMarketSuspendedIsRequired(t *testing.T) {
 			t.Errorf("got %+v, want an error", got)
 		}
 	}
-	c, _ := newClient(t, reply(200, `{"status":0,"data":{"pair":{"is_temporarily_suspended":true,"id":11}}}`))
+	c, _ := newClient(t, reply(200, strings.Replace(fixture(t, "pair.json"), `"is_temporarily_suspended":false`, `"is_temporarily_suspended":true`, 1)))
 	if got, err := c.Market(t.Context(), 11); err != nil || !got.Suspended {
 		t.Errorf("got %+v, %v", got, err)
+	}
+}
+
+// A reply for another market or currency, or one without a value that matters
+// for orders and transfers, is an error.
+func TestIncompleteReplies(t *testing.T) {
+	market := func(c *Client) error { _, err := c.Market(t.Context(), 11); return err }
+	markets := func(c *Client) error { _, err := c.Markets(t.Context()); return err }
+	currency := func(c *Client) error { _, err := c.Currency(t.Context(), 9); return err }
+	currencies := func(c *Client) error { _, err := c.Currencies(t.Context()); return err }
+
+	pair := `{"id":11,"is_temporarily_suspended":false,"price_precision":0,"base_currency":{"id":9,"precision":2},"quote_currency":{"id":2,"precision":0}}`
+	coin := `{"id":9,"precision":2,"deposit":1,"withdraw":0}`
+	for _, tt := range []struct {
+		call   func(*Client) error
+		item   string
+		one    string
+		remove []string
+	}{
+		{market, pair, `{"pair":%s}`, []string{`"id":11`, `"price_precision":0`, `"id":9`, `"precision":2`, `"id":2`, `"precision":0`}},
+		{markets, pair, `{"pairs":[%s]}`, []string{`"id":11`, `"price_precision":0`, `"id":9`, `"precision":2`, `"id":2`, `"precision":0`}},
+		{currency, coin, `{"currency":%s}`, []string{`"id":9`, `"precision":2`, `"deposit":1`, `"withdraw":0`}},
+		{currencies, coin, `{"currencies":[%s]}`, []string{`"id":9`, `"precision":2`, `"deposit":1`, `"withdraw":0`}},
+	} {
+		body := func(item string) string { return `{"status":0,"data":` + fmt.Sprintf(tt.one, item) + `}` }
+		c, _ := newClient(t, reply(200, body(tt.item)))
+		if err := tt.call(c); err != nil {
+			t.Errorf("%s: %v", tt.item, err)
+		}
+		for _, field := range tt.remove {
+			key, _, _ := strings.Cut(field, ":")
+			for _, bad := range []string{`"other":1`, key + ":null"} {
+				item := strings.Replace(tt.item, field, bad, 1)
+				c, _ := newClient(t, reply(200, body(item)))
+				if err := tt.call(c); err == nil {
+					t.Errorf("%s: no error", item)
+				}
+			}
+		}
+	}
+
+	c, _ := newClient(t, reply(200, fixture(t, "pair.json")))
+	if got, err := c.Market(t.Context(), 12); err == nil || got != nil {
+		t.Errorf("another market: got %+v", got)
+	}
+	c, _ = newClient(t, reply(200, fixture(t, "currency.json")))
+	if got, err := c.Currency(t.Context(), 7); err == nil || got != nil {
+		t.Errorf("another currency: got %+v", got)
 	}
 }
 
@@ -174,6 +223,7 @@ func TestOrderBooksFailure(t *testing.T) {
 		`{"11":{"buys":[],"sells":null}}`:                 false,
 		`{"btc":{"buys":[],"sells":[]}}`:                  false,
 		`[]`:                                              false,
+		`{}`:                                              false,
 	} {
 		c, _ := newClient(t, reply(200, body))
 		_, err := c.OrderBooks(t.Context())
@@ -206,7 +256,7 @@ func TestTradesBadRows(t *testing.T) {
 	}
 	for _, row := range []string{
 		strings.Replace(good, "1,2", `"x",2`, 1), strings.Replace(good, "1,2", "1,null", 1),
-		strings.Replace(good, `"buy"`, "null", 1), strings.Replace(good, `"buy"`, "1", 1),
+		strings.Replace(good, `"buy"`, "null", 1), strings.Replace(good, `"buy"`, "1", 1), strings.Replace(good, `"buy"`, `"hold"`, 1),
 		strings.Replace(good, "1797896459", "null", 1), strings.Replace(good, "1797896459", `"x"`, 1),
 		strings.Replace(good, `"a"`, "7", 1), `[1,2]`, `{}`, `null`,
 	} {
