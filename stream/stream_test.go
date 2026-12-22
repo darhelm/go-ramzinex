@@ -470,7 +470,9 @@ func TestCloseDuringTraffic(t *testing.T) {
 			}
 		}))
 		conn := connect(t, c, s)
-		receive(t, s.commands, "subscribe command")
+		// Close has sent an unsubscribe command in the round before.
+		for receive(t, s.commands, "subscribe command").Subscribe == nil {
+		}
 		for i := range 200 {
 			conn.send(push("orderbook:11", bookData, i+1))
 		}
