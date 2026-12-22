@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/darhelm/go-ramzinex/internal/wire"
 )
 
 // OrderRequest describes a new order.
@@ -49,7 +51,7 @@ func (r OrderRequest) check() error {
 
 // checkAmount reports whether s can be sent as a price or an amount.
 func checkAmount(name, s string) error {
-	if !isPlainDecimal(s) || strings.Trim(s, "0.") == "" {
+	if !wire.IsPlainDecimal(s) || strings.Trim(s, "0.") == "" {
 		return fmt.Errorf("ramzinex: %s must be a positive decimal number such as \"0.05\", got %.40q", name, s)
 	}
 	return nil
@@ -189,23 +191,23 @@ type orderWire struct {
 	// These three also exist as numbers named "..._nr", but those are wrong: the
 	// documentation shows "70.46 usdt" with amount_nr 70.45, and "2.00 usdt" with
 	// total_payment_nr 200.
-	Amount       displayAmount `json:"amount"`
-	TotalPayment displayAmount `json:"total_payment"`
-	NetReceived  displayAmount `json:"net_received"`
+	Amount       wire.DisplayAmount `json:"amount"`
+	TotalPayment wire.DisplayAmount `json:"total_payment"`
+	NetReceived  wire.DisplayAmount `json:"net_received"`
 
-	Price         decimal `json:"order_price_nr"`
-	QuoteAmount   decimal `json:"amount_quote_nr"`
-	AveragePrice  decimal `json:"average_price_nr"`
-	Filled        decimal `json:"filled_nr"`
-	FilledPercent decimal `json:"percent_num"`
-	Fee           decimal `json:"commission_nr"`
-	FeeCurrencyID int64   `json:"commission_currency_id"`
+	Price         wire.Decimal `json:"order_price_nr"`
+	QuoteAmount   wire.Decimal `json:"amount_quote_nr"`
+	AveragePrice  wire.Decimal `json:"average_price_nr"`
+	Filled        wire.Decimal `json:"filled_nr"`
+	FilledPercent wire.Decimal `json:"percent_num"`
+	Fee           wire.Decimal `json:"commission_nr"`
+	FeeCurrencyID int64        `json:"commission_currency_id"`
 
-	StopPrice      looseText `json:"stop_price"`
-	LimitPrice     looseText `json:"limit_price"`
-	StopLimitPrice looseText `json:"stop_limit_price"`
-	ReferenceID    looseText `json:"reference_id"`
-	CreatedAt      unixTime  `json:"created_at_ms"`
+	StopPrice      wire.LooseText `json:"stop_price"`
+	LimitPrice     wire.LooseText `json:"limit_price"`
+	StopLimitPrice wire.LooseText `json:"stop_limit_price"`
+	ReferenceID    wire.LooseText `json:"reference_id"`
+	CreatedAt      wire.UnixTime  `json:"created_at_ms"`
 }
 
 // check requires the fields without which an order cannot be acted on.
@@ -216,7 +218,7 @@ func (w orderWire) check() error {
 	if w.Side != SideBuy && w.Side != SideSell {
 		return fmt.Errorf("order %d has the unknown side %q", w.ID, w.Side)
 	}
-	if err := present("amount", string(w.Amount), "filled_nr", string(w.Filled)); err != nil {
+	if err := wire.Present("amount", string(w.Amount), "filled_nr", string(w.Filled)); err != nil {
 		return fmt.Errorf("order %d: %w", w.ID, err)
 	}
 	return nil

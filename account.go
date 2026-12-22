@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+
+	"github.com/darhelm/go-ramzinex/internal/wire"
 )
 
 // Balance is the holding of one currency.
@@ -16,9 +18,9 @@ type Balance struct {
 }
 
 type balanceWire struct {
-	CurrencyID int64   `json:"currency_id"`
-	Total      decimal `json:"total_nr"`
-	InOrders   decimal `json:"in_order_nr"`
+	CurrencyID int64        `json:"currency_id"`
+	Total      wire.Decimal `json:"total_nr"`
+	InOrders   wire.Decimal `json:"in_order_nr"`
 }
 
 type balancesEnvelope struct{ envelope[[]balanceWire] }
@@ -28,7 +30,7 @@ func (e *balancesEnvelope) check() error {
 		return err
 	}
 	for i, w := range *e.Data {
-		if err := present("total_nr", string(w.Total), "in_order_nr", string(w.InOrders)); err != nil {
+		if err := wire.Present("total_nr", string(w.Total), "in_order_nr", string(w.InOrders)); err != nil {
 			return fmt.Errorf("balance %d: %w", i, err)
 		}
 	}
@@ -76,7 +78,7 @@ func (c *Client) balance(ctx context.Context, kind string, currencyID int64) (st
 	if err := checkID("currency", currencyID); err != nil {
 		return "", err
 	}
-	var out envelope[decimal]
+	var out envelope[wire.Decimal]
 	r := privateRead(fmt.Sprintf("/v1.0/exchange/users/me/funds/%s/currency/%d", kind, currencyID))
 	if err := c.do(ctx, r, &out); err != nil {
 		return "", err
@@ -100,14 +102,14 @@ type feeWire Fee
 
 func (w *feeWire) UnmarshalJSON(b []byte) error {
 	var object struct {
-		Maker decimal `json:"makerPercent"`
-		Taker decimal `json:"takerPercent"`
+		Maker wire.Decimal `json:"makerPercent"`
+		Taker wire.Decimal `json:"takerPercent"`
 	}
 	if err := json.Unmarshal(b, &object); err != nil {
 		return err
 	}
 	*w = feeWire{MakerPercent: string(object.Maker), TakerPercent: string(object.Taker)}
-	return present("makerPercent", w.MakerPercent, "takerPercent", w.TakerPercent)
+	return wire.Present("makerPercent", w.MakerPercent, "takerPercent", w.TakerPercent)
 }
 
 type feesEnvelope struct {

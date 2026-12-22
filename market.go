@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strconv"
 	"time"
+
+	"github.com/darhelm/go-ramzinex/internal/wire"
 )
 
 // Text is a text in English and Persian.
@@ -222,8 +224,8 @@ type currencyWire struct {
 	PairIDs          []int64          `json:"related_pairs"`
 	RialPairID       int64            `json:"rial_related_pair"`
 	DefaultNetworkID int64            `json:"default_network_id"`
-	DepositEnabled   flag             `json:"deposit"`
-	WithdrawEnabled  flag             `json:"withdraw"`
+	DepositEnabled   wire.Flag        `json:"deposit"`
+	WithdrawEnabled  wire.Flag        `json:"withdraw"`
 	DemoEnabled      bool             `json:"demo_enabled"`
 	CurrencyBox      int              `json:"currency_box"`
 	Products         CurrencyProducts `json:"currency_hub"`
@@ -325,73 +327,22 @@ type Level struct {
 	Amount string // In the base currency.
 }
 
-type bookWire struct {
-	Buys  levels `json:"buys"`
-	Sells levels `json:"sells"`
-}
-
-// levels decodes rows of [price, amount, total, ...]. The remaining elements are
-// not documented.
-type levels []Level
-
-func (l *levels) UnmarshalJSON(b []byte) error {
-	list := make(levels, 0, min(len(b)/48, 64)) // Most rows take 48 bytes or more.
-	err := arrayElements(b, func(i int, row []byte) error {
-		var level Level
-		err := arrayElements(row, func(j int, value []byte) (err error) {
-			switch j {
-			case 0:
-				level.Price, err = decimalText(value)
-			case 1:
-				level.Amount, err = decimalText(value)
-			}
-			return err
-		})
-		if err == nil {
-			err = present("price", level.Price, "amount", level.Amount)
-		}
-		if err != nil {
-			return fmt.Errorf("order book level %d: %w", i, err)
-		}
-		list = append(list, level)
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	*l = list
-	return nil
-}
-
-func (w bookWire) check() error {
-	if w.Buys == nil || w.Sells == nil {
-		return errors.New("order book has no buys or no sells")
-	}
-	return nil
-}
-
-func (w bookWire) book() OrderBook {
-	bids, asks := w.Buys, w.Sells
-	if len(bids) > 1 && lessDecimal(bids[0].Price, bids[len(bids)-1].Price) {
-		slices.Reverse(bids)
-	}
-	if len(asks) > 1 && lessDecimal(asks[len(asks)-1].Price, asks[0].Price) {
-		slices.Reverse(asks)
-	}
+func newOrderBook(w wire.Book) OrderBook {
+	bids, asks := wire.Sides[Level](w)
 	return OrderBook{Bids: bids, Asks: asks}
 }
 
-type bookEnvelope struct{ envelope[bookWire] }
+type bookEnvelope struct{ envelope[wire.Book] }
 
 func (e *bookEnvelope) check() error {
 	if err := e.envelope.check(); err != nil {
 		return err
 	}
-	return e.Data.check()
+	return e.Data.Check()
 }
 
 // booksWire is sent without a status and data envelope.
-type booksWire map[int64]bookWire
+type booksWire map[int64]wire.Book
 
 func (w *booksWire) failed() bool { return false }
 
@@ -400,7 +351,7 @@ func (w *booksWire) check() error {
 		return errors.New("response has no order books")
 	}
 	for id, book := range *w {
-		if err := book.check(); err != nil {
+		if err := book.Check(); err != nil {
 			return fmt.Errorf("pair %d: %w", id, err)
 		}
 	}
@@ -419,7 +370,7 @@ func (c *Client) OrderBook(ctx context.Context, pairID int64) (*OrderBook, error
 	if err := c.do(ctx, r, &out); err != nil {
 		return nil, err
 	}
-	book := out.Data.book()
+	book := newOrderBook(*out.Data)
 	return &book, nil
 }
 
@@ -434,7 +385,7 @@ func (c *Client) OrderBooks(ctx context.Context) (map[int64]OrderBook, error) {
 	}
 	books := make(map[int64]OrderBook, len(out))
 	for id, w := range out {
-		books[id] = w.book()
+		books[id] = newOrderBook(w)
 	}
 	return books, nil
 }
@@ -448,39 +399,6 @@ type Trade struct {
 	Time   time.Time
 }
 
-type tradeWire Trade
-
-// UnmarshalJSON reads [price, amount, "date time", side, Unix time, hash].
-func (w *tradeWire) UnmarshalJSON(b []byte) error {
-	err := arrayElements(b, func(i int, value []byte) (err error) {
-		switch i {
-		case 0:
-			w.Price, err = decimalText(value)
-		case 1:
-			w.Amount, err = decimalText(value)
-		case 3:
-			err = json.Unmarshal(value, &w.Side)
-		case 4:
-			var t unixTime
-			err = t.UnmarshalJSON(value)
-			w.Time = t.Time
-		case 5:
-			err = json.Unmarshal(value, &w.ID)
-		}
-		return err
-	})
-	if err == nil {
-		err = present("price", w.Price, "amount", w.Amount, "side", w.Side, "id", w.ID)
-	}
-	if err == nil && w.Time.IsZero() {
-		err = errors.New("missing time")
-	}
-	if err != nil {
-		return fmt.Errorf("trade: %w", err)
-	}
-	return nil
-}
-
 // Trades returns the latest trades of a market, at most 50, newest first.
 //
 // https://docs.ramzinex.ir/#operation/tradeId
@@ -488,7 +406,7 @@ func (c *Client) Trades(ctx context.Context, pairID int64) ([]Trade, error) {
 	if err := checkID("pair", pairID); err != nil {
 		return nil, err
 	}
-	var out envelope[[]tradeWire]
+	var out envelope[[]wire.Trade]
 	r := marketDataRequest(fmt.Sprintf("orderbooks/%d/trades", pairID))
 	if err := c.do(ctx, r, &out); err != nil {
 		return nil, err
@@ -512,13 +430,13 @@ type Ticker struct {
 }
 
 type tickerWire struct {
-	Open          decimal `json:"open"`
-	Close         decimal `json:"close"`
-	High          decimal `json:"highest"`
-	Low           decimal `json:"lowest"`
-	BaseVolume    decimal `json:"baseVolume"`
-	QuoteVolume   decimal `json:"quoteVolume"`
-	ChangePercent decimal `json:"changePercent"`
+	Open          wire.Decimal `json:"open"`
+	Close         wire.Decimal `json:"close"`
+	High          wire.Decimal `json:"highest"`
+	Low           wire.Decimal `json:"lowest"`
+	BaseVolume    wire.Decimal `json:"baseVolume"`
+	QuoteVolume   wire.Decimal `json:"quoteVolume"`
+	ChangePercent wire.Decimal `json:"changePercent"`
 }
 
 func (w tickerWire) ticker() Ticker {
@@ -543,7 +461,7 @@ func (e *tickersEnvelope) check() error {
 	}
 	for id, w := range *e.Data {
 		t := w.ticker()
-		if err := present("open", t.Open, "close", t.Close, "highest", t.High, "lowest", t.Low,
+		if err := wire.Present("open", t.Open, "close", t.Close, "highest", t.High, "lowest", t.Low,
 			"baseVolume", t.BaseVolume, "quoteVolume", t.QuoteVolume, "changePercent", t.ChangePercent); err != nil {
 			return fmt.Errorf("pair %d: %w", id, err)
 		}
@@ -569,14 +487,14 @@ func (c *Client) Tickers(ctx context.Context) (map[int64]Ticker, error) {
 
 // priceWire is a number from market_buy_price and an object with a price from
 // market_sell_price.
-type priceWire struct{ Price decimal }
+type priceWire struct{ Price wire.Decimal }
 
 func (w *priceWire) UnmarshalJSON(b []byte) error {
 	if len(b) > 0 && b[0] != '{' {
 		return w.Price.UnmarshalJSON(b)
 	}
 	var object struct {
-		Price decimal `json:"price"`
+		Price wire.Decimal `json:"price"`
 	}
 	err := json.Unmarshal(b, &object)
 	w.Price = object.Price
@@ -589,7 +507,7 @@ func (e *priceEnvelope) check() error {
 	if err := e.envelope.check(); err != nil {
 		return err
 	}
-	return present("price", string(e.Data.Price))
+	return wire.Present("price", string(e.Data.Price))
 }
 
 // BestPrice returns the best open order on one side of a market: the highest bid
@@ -630,13 +548,13 @@ type Candle struct {
 }
 
 type candlesWire struct {
-	State  string     `json:"s"`
-	Time   []unixTime `json:"t"`
-	Open   []decimal  `json:"o"`
-	High   []decimal  `json:"h"`
-	Low    []decimal  `json:"l"`
-	Close  []decimal  `json:"c"`
-	Volume []decimal  `json:"v"`
+	State  string          `json:"s"`
+	Time   []wire.UnixTime `json:"t"`
+	Open   []wire.Decimal  `json:"o"`
+	High   []wire.Decimal  `json:"h"`
+	Low    []wire.Decimal  `json:"l"`
+	Close  []wire.Decimal  `json:"c"`
+	Volume []wire.Decimal  `json:"v"`
 }
 
 func (w *candlesWire) failed() bool { return false }
@@ -653,10 +571,10 @@ func (w *candlesWire) check() error {
 	if w.Time == nil {
 		return errors.New("response has no candles")
 	}
-	if slices.ContainsFunc(w.Time, func(t unixTime) bool { return t.IsZero() }) {
+	if slices.ContainsFunc(w.Time, func(t wire.UnixTime) bool { return t.IsZero() }) {
 		return errors.New("candle has no time")
 	}
-	for _, column := range [][]decimal{w.Open, w.High, w.Low, w.Close, w.Volume} {
+	for _, column := range [][]wire.Decimal{w.Open, w.High, w.Low, w.Close, w.Volume} {
 		if len(column) != len(w.Time) {
 			return errors.New("candle columns differ in length")
 		}
