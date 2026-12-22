@@ -1,0 +1,213 @@
+package ramzinex
+
+import (
+	"encoding/json"
+	"errors"
+	"math/big"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestDecimalText(t *testing.T) {
+	good := map[string]string{
+		`44930.52`:                   "44930.52",
+		`"44930.52"`:                 "44930.52",
+		`13144015921`:                "13144015921",
+		`0.00000001`:                 "0.00000001",
+		`1e-8`:                       "0.00000001",
+		`1.25E-7`:                    "0.000000125",
+		`-3e-7`:                      "-0.0000003",
+		`12.5e1`:                     "125",
+		`1.5e+3`:                     "1500",
+		`12.345e1`:                   "123.45",
+		`0e0`:                        "0",
+		`-1.64`:                      "-1.64",
+		`1.50`:                       "1.50",
+		`0`:                          "0",
+		`2909177.9988228367`:         "2909177.9988228367",
+		`123456789012345678.1234567`: "123456789012345678.1234567",
+		`null`:                       "",
+	}
+	for in, want := range good {
+		var d decimal
+		if err := json.Unmarshal([]byte(in), &d); err != nil || string(d) != want {
+			t.Errorf("%s: got %q, %v, want %q", in, d, err, want)
+		}
+	}
+	for _, in := range []string{`"abc"`, `{}`, `[]`, `""`, `"-"`, `true`, `"1,000"`, `" 1"`, `"NaN"`, `"Inf"`, `"0x10"`, `"01"`, `"1."`, `".5"`, `"+1"`, `1e999`, `"1e"`, `"null"`} {
+		d := decimal("old")
+		if err := json.Unmarshal([]byte(in), &d); err == nil {
+			t.Errorf("%s: got %q, want an error", in, d)
+		}
+	}
+}
+
+func FuzzDecimalText(f *testing.F) {
+	for _, s := range []string{`1e-8`, `-12.50E+3`, `"0.1"`, `null`, `"abc"`, `0.0e5`, `1e100`} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		got, err := decimalText([]byte(s))
+		if err != nil || got == "" {
+			return
+		}
+		if !isPlainDecimal(strings.TrimPrefix(got, "-")) {
+			t.Fatalf("%q became %q, not a plain decimal", s, got)
+		}
+		want, ok := new(big.Rat).SetString(strings.Trim(s, `"`))
+		value, _ := new(big.Rat).SetString(got)
+		if !ok || want.Cmp(value) != 0 {
+			t.Fatalf("%q became %q, a different value", s, got)
+		}
+	})
+}
+
+func TestTimeFormats(t *testing.T) {
+	want := time.Date(2026, 12, 21, 23, 40, 59, 0, time.UTC)
+	for in, want := range map[string]time.Time{
+		`1797896459`:    want,
+		`1797896459000`: want,
+		`1797896459123`: want.Add(123 * time.Millisecond),
+		`null`:          {},
+	} {
+		var got unixTime
+		if err := json.Unmarshal([]byte(in), &got); err != nil || !got.Equal(want) || got.Location() != time.UTC {
+			t.Errorf("%s: got %v, %v, want %v", in, got, err, want)
+		}
+	}
+	for _, in := range []string{`0`, `-1`, `"1797896459"`, `1.5`, `"now"`, `{}`} {
+		var got unixTime
+		if err := got.UnmarshalJSON([]byte(in)); err == nil {
+			t.Errorf("%s: got %v, want an error", in, got)
+		}
+	}
+}
+
+func TestDisplayAmount(t *testing.T) {
+	for in, want := range map[string]string{
+		`"1,452.36 silly"`:             "1452.36",
+		`"2 usdt"`:                     "2",
+		`"0.00 xaut (gold mili gram)"`: "0.00",
+		`"1,319,977 irr"`:              "1319977",
+		`null`:                         "",
+	} {
+		var got displayAmount
+		if err := json.Unmarshal([]byte(in), &got); err != nil || string(got) != want {
+			t.Errorf("%s: got %q, %v, want %q", in, got, err, want)
+		}
+	}
+	for _, in := range []string{`""`, `"usdt"`, `"null"`, `5`, `{}`} {
+		var got displayAmount
+		if err := json.Unmarshal([]byte(in), &got); err == nil {
+			t.Errorf("%s: got %q, want an error", in, got)
+		}
+	}
+}
+
+func TestLooseTextAndFlag(t *testing.T) {
+	var v struct {
+		A, B, C looseText
+		D, E    flag
+	}
+	if err := json.Unmarshal([]byte(`{"A":"603,794 irr","B":1e-3,"C":null,"D":1,"E":0}`), &v); err != nil {
+		t.Fatal(err)
+	}
+	if v.A != "603,794 irr" || v.B != "0.001" || v.C != "" || !v.D || v.E {
+		t.Errorf("got %+v", v)
+	}
+	for _, in := range []string{`{"A":{}}`, `{"D":2}`, `{"D":null}`} {
+		if err := json.Unmarshal([]byte(in), &v); err == nil {
+			t.Errorf("%s: want an error", in)
+		}
+	}
+}
+
+func TestLevels(t *testing.T) {
+	var got levels
+	in := ` [ [2915001, 205.83,599994655.83,false,null,66,1797896504821] ,["0.00001",1e-8,"a,]\"[",{"x":[1,2]}],[1,2] ] `
+	if err := json.Unmarshal([]byte(in), &got); err != nil {
+		t.Fatal(err)
+	}
+	want := levels{{"2915001", "205.83"}, {"0.00001", "0.00000001"}, {"1", "2"}}
+	if len(got) != 3 || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Errorf("got %q", got)
+	}
+	if err := json.Unmarshal([]byte(`[]`), &got); err != nil || got == nil || len(got) != 0 {
+		t.Errorf("empty list: got %v, %v", got, err)
+	}
+}
+
+func TestBadPriceIsError(t *testing.T) {
+	for _, in := range []string{
+		`[["abc",1]]`, `[[1,"abc"]]`, `[[null,1]]`, `[[1,null]]`, `[[1]]`, `[[]]`, `[1]`, `[null]`, `{}`, `"x"`, `[{"price":1}]`, `[["",1]]`,
+	} {
+		var got levels
+		if err := json.Unmarshal([]byte(in), &got); err == nil || got != nil {
+			t.Errorf("%s: got %v, %v, want an error and nothing decoded", in, got, err)
+		}
+	}
+}
+
+// arrayElements must split exactly as encoding/json does.
+func FuzzArrayElements(f *testing.F) {
+	for _, s := range []string{`[]`, `[1,"a,]\"",[2,{"b":[3]}],null]`, ` [ [1] , 2 ] `, `[""]`, `[[[]],{}]`, `{"a":1}`, `["\\",1]`} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		if !json.Valid([]byte(s)) {
+			return
+		}
+		var want []json.RawMessage
+		wantErr := json.Unmarshal([]byte(s), &want) != nil || strings.TrimSpace(s) == "null"
+		var got []string
+		err := arrayElements([]byte(s), func(i int, e []byte) error {
+			if i != len(got) {
+				t.Fatalf("index %d, want %d", i, len(got))
+			}
+			got = append(got, string(e))
+			return nil
+		})
+		if (err != nil) != wantErr {
+			t.Fatalf("%q: error %v, want error %v", s, err, wantErr)
+		}
+		if err != nil {
+			return
+		}
+		if len(got) != len(want) {
+			t.Fatalf("%q: got %d elements, want %d", s, len(got), len(want))
+		}
+		for i := range got {
+			if got[i] != string(want[i]) {
+				t.Fatalf("%q: element %d is %q, want %q", s, i, got[i], want[i])
+			}
+		}
+	})
+}
+
+func FuzzOrderBook(f *testing.F) {
+	f.Add(`{"status":0,"data":{"buys":[[2915001,205.83]],"sells":[]}}`)
+	f.Add(`{"status":0,"data":{"buys":[["x",1]],"sells":null}}`)
+	f.Fuzz(func(t *testing.T, s string) {
+		var e bookEnvelope
+		if json.Unmarshal([]byte(s), &e) != nil || e.failed() || e.check() != nil {
+			return
+		}
+		book := e.Data.book()
+		for _, level := range append(book.Bids, book.Asks...) {
+			for _, v := range []string{level.Price, level.Amount} {
+				if !isPlainDecimal(strings.TrimPrefix(v, "-")) {
+					t.Fatalf("%q gave the value %q", s, v)
+				}
+			}
+		}
+	})
+}
+
+func TestArrayElementsStopsOnError(t *testing.T) {
+	stop := errors.New("stop")
+	n := 0
+	if err := arrayElements([]byte(`[1,2,3]`), func(int, []byte) error { n++; return stop }); err != stop || n != 1 {
+		t.Errorf("got %v after %d elements", err, n)
+	}
+}
