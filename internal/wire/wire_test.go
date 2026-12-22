@@ -113,12 +113,13 @@ func TestInfo(t *testing.T) {
 		C    Info[UnixTime]
 		D    Info[Decimal]
 		E, F Info[Decimal]
+		G    Info[[]int]
 	}
 	v.B.Value = "old"
-	if err := json.Unmarshal([]byte(`{"A":"x","B":{"en":"x"},"C":"2026-12-22 00:00","D":"-","E":1e-3,"F":null}`), &v); err != nil {
+	if err := json.Unmarshal([]byte(`{"A":"x","B":{"en":"x"},"C":"2026-12-22 00:00","D":"-","E":1e-3,"F":null,"G":[1,"x"]}`), &v); err != nil {
 		t.Fatal(err)
 	}
-	if v.A.Value != "x" || v.B.Value != "" || !v.C.Value.IsZero() || v.D.Value != "" || v.E.Value != "0.001" || v.F.Value != "" {
+	if v.A.Value != "x" || v.B.Value != "" || !v.C.Value.IsZero() || v.D.Value != "" || v.E.Value != "0.001" || v.F.Value != "" || v.G.Value != nil {
 		t.Errorf("got %+v", v)
 	}
 }

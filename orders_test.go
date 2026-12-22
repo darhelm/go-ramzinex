@@ -139,6 +139,7 @@ func TestWriteOutcome(t *testing.T) {
 		{"connection lost", lost, true, 0, 0},
 		{"broken off", broken(200, `{"sta`), true, 200, 0},
 		{"refusal broken off", broken(400, `{"status":-9,`), true, 400, 0},
+		{"200 with a refusal broken off", broken(200, `{"status":-9}`), true, 200, 0},
 		{"empty", reply(200, ``), true, 200, 0},
 		{"no content", reply(204, ``), true, 204, 0},
 		{"null", reply(200, `null`), true, 200, 0},
@@ -510,6 +511,13 @@ func TestOpenOrdersWhileTheyChange(t *testing.T) {
 		}
 	}
 
+	// A new total is enough to start over, before all pages are read.
+	l := &openOrders{ids: ids(1, 250), size: 100, change: once(func(l *openOrders) { l.ids = l.ids[:249] })}
+	c, srv := newClient(t, l.ServeHTTP)
+	if got, err := c.OpenOrders(t.Context()); err != nil || len(got) != 249 || srv.count() != 1+1+3 {
+		t.Errorf("last one closes: got %d orders, %v after %d requests", len(got), err, srv.count())
+	}
+
 	for name, l := range map[string]*openOrders{
 		"always changing": {ids: ids(1, 150), size: 100, change: func(l *openOrders, _ int) { l.ids = l.ids[1:] }},
 		"no progress":     {ids: ids(1, 5), size: 1},
@@ -534,7 +542,7 @@ func TestOpenOrdersWhileTheyChange(t *testing.T) {
 		}
 	}
 
-	c, srv := newClient(t, reply(400, ``))
+	c, srv = newClient(t, reply(400, ``))
 	if _, err := c.OpenOrders(t.Context()); err == nil || srv.count() != 1 {
 		t.Errorf("another error was repeated: %v, %d requests", err, srv.count())
 	}

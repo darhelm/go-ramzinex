@@ -309,6 +309,18 @@ func TestTimeout(t *testing.T) {
 	}
 }
 
+func TestCanceledDuringRequest(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	c, srv := newClient(t, func(http.ResponseWriter, *http.Request) {
+		cancel()
+		panic(http.ErrAbortHandler)
+	}, func(o *Options) { o.MaxRetries = 5 })
+	_, err := c.Markets(ctx)
+	if !errors.Is(err, context.Canceled) && !errors.Is(err, io.EOF) || strings.Contains(err.Error(), "waiting to retry") || srv.count() != 1 {
+		t.Errorf("got %v after %d requests", err, srv.count())
+	}
+}
+
 func TestTruncatedResponse(t *testing.T) {
 	c, srv := newClient(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Length", "100")

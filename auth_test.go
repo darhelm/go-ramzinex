@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -195,6 +196,48 @@ func TestProvenTokenRenewedAtOnce(t *testing.T) {
 				t.Errorf("%s: %d logins, want %d", name, s.logins, tt.logins)
 			}
 		})
+	}
+}
+
+// That an earlier token worked says nothing about the one that replaces it.
+func TestNewTokenIsNotProven(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := &tokenServer{issue: func(n int) string { return jwt(time.Now().Unix()+3600, fmt.Sprint(n)) }}
+		c, err := NewClient(Options{BaseURL: "http://127.0.0.1", APIKey: testKey, APISecret: testSecret, HTTPClient: &http.Client{Transport: inMemory{srv}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.TotalBalance(t.Context(), 9); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Hour)
+		if _, err := c.token(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		srv.valid.Store("revoked")
+		if _, err := c.TotalBalance(t.Context(), 9); !errors.Is(err, ErrUnauthorized) || srv.logins.Load() != 2 {
+			t.Errorf("got %v after %d logins, want 2", err, srv.logins.Load())
+		}
+	})
+	s := &tokenStore{value: "new"}
+	s.accepted("old", nil)
+	if s.proven {
+		t.Error("a late answer to the old token vouched for the new one")
+	}
+}
+
+// One endpoint may reject every token while others accept them. A read of it is
+// repeated once, not for ever.
+func TestAlwaysUnauthorizedEndpoint(t *testing.T) {
+	var c *Client
+	c, srv := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+		c.tokens.accepted(strings.TrimPrefix(r.Header.Get("Authorization2"), "Bearer "), nil) // By another call.
+		w.WriteHeader(http.StatusUnauthorized)
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if _, err := c.Balances(ctx); !errors.Is(err, ErrUnauthorized) || srv.count() != 2 || srv.logins != 2 {
+		t.Errorf("got %v after %d calls and %d logins", err, srv.count(), srv.logins)
 	}
 }
 
