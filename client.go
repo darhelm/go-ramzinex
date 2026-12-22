@@ -72,9 +72,7 @@ type Options struct {
 // Client calls the Ramzinex API. Create it with [NewClient] and share it: it is
 // safe for concurrent use.
 type Client struct {
-	*secrets
-	tokens     *tokenStore
-	http       http.Client
+	hidden     func() *secrets
 	userAgent  string
 	maxRetries int
 }
@@ -110,9 +108,9 @@ func NewClient(opts Options) (*Client, error) {
 		return nil, err
 	}
 
+	s := &secrets{apiKey: opts.APIKey, apiSecret: opts.APISecret, baseURL: baseURL, marketDataURL: marketDataURL}
 	c := &Client{
-		secrets:    &secrets{opts.APIKey, opts.APISecret, baseURL, marketDataURL},
-		tokens:     &tokenStore{},
+		hidden:     func() *secrets { return s },
 		userAgent:  opts.UserAgent,
 		maxRetries: max(opts.MaxRetries, 0),
 	}
@@ -123,14 +121,14 @@ func NewClient(opts Options) (*Client, error) {
 		c.userAgent = "go-ramzinex/" + Version
 	}
 	if opts.HTTPClient != nil {
-		c.http = *opts.HTTPClient
+		s.http = *opts.HTTPClient
 	} else {
-		c.http = http.Client{Transport: newTransport(), Timeout: opts.Timeout}
+		s.http = http.Client{Transport: newTransport(), Timeout: opts.Timeout}
 		if opts.Timeout == 0 {
-			c.http.Timeout = defaultTimeout
+			s.http.Timeout = defaultTimeout
 		}
 	}
-	c.http.CheckRedirect = sameHostRedirects(c.http.CheckRedirect)
+	s.http.CheckRedirect = sameHostRedirects(s.http.CheckRedirect)
 	return c, nil
 }
 
@@ -145,7 +143,7 @@ func checkURL(name, raw, fallback string) (string, error) {
 		return fallback, nil
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" && u.Scheme != "http" || u.Host == "" || strings.ContainsAny(raw, "?#") {
+	if err != nil || u.Scheme != "https" && u.Scheme != "http" || u.Host == "" || strings.ContainsAny(raw, "?#") || strings.Contains(raw, redactedText) {
 		return "", fmt.Errorf("ramzinex: %s must be an http or https URL without a query or fragment", name)
 	}
 	return strings.TrimRight(raw, "/"), nil
@@ -198,7 +196,7 @@ func (r request) wrap(err error) error {
 
 // do sends r, repeating it if allowed, and decodes the response into out.
 func (c *Client) do(ctx context.Context, r request, out payload) error {
-	if r.private && c.apiKey == "" {
+	if r.private && c.hidden().apiKey == "" {
 		return ErrNoCredentials
 	}
 	var body []byte
@@ -224,17 +222,17 @@ func (c *Client) do(ctx context.Context, r request, out payload) error {
 		}
 		header, err := c.send(ctx, r, body, token, out)
 		if err == nil {
-			c.tokens.accepted(token, nil)
+			c.hidden().tokens.accepted(token, nil)
 			return nil
 		}
 		if r.private && errors.Is(err, ErrUnauthorized) {
 			// The next call gets a new token. A read is repeated once with it.
-			if c.tokens.rejected(token, err) && r.retry && !renewed {
+			if c.hidden().tokens.rejected(token, err) && r.retry && !renewed {
 				renewed = true
 				continue
 			}
 		} else if r.private {
-			c.tokens.accepted(token, err)
+			c.hidden().tokens.accepted(token, err)
 		}
 		if !r.retry || attempt >= c.maxRetries || ctx.Err() != nil || !temporary(err) {
 			return err
@@ -260,9 +258,9 @@ func (c *Client) do(ctx context.Context, r request, out payload) error {
 
 // send makes one HTTP request. The header is nil if there was no response.
 func (c *Client) send(ctx context.Context, r request, body []byte, token string, out payload) (http.Header, error) {
-	target := c.baseURL + r.path
+	target := c.hidden().baseURL + r.path
 	if r.marketData {
-		target = c.marketDataURL + r.path
+		target = c.hidden().marketDataURL + r.path
 	}
 	if len(r.query) > 0 {
 		target += "?" + r.query.Encode()
@@ -277,11 +275,11 @@ func (c *Client) send(ctx context.Context, r request, body []byte, token string,
 		req.Header.Set("Content-Type", "application/json")
 	}
 	if token != "" {
-		req.Header.Set("x-api-key", c.apiKey)
+		req.Header.Set("x-api-key", c.hidden().apiKey)
 		req.Header.Set("Authorization2", "Bearer "+token)
 	}
 
-	resp, err := c.http.Do(req)
+	resp, err := c.hidden().http.Do(req)
 	if err != nil {
 		return nil, r.outcome(networkError{err}, nil)
 	}
@@ -349,7 +347,7 @@ func (c *Client) decode(statusCode int, data []byte, readErr error, token string
 
 // redact removes credentials that the server echoes back.
 func (c *Client) redact(body []byte, token string) []byte {
-	for _, secret := range []string{c.apiKey, c.apiSecret, token} {
+	for _, secret := range []string{c.hidden().apiKey, c.hidden().apiSecret, token} {
 		if secret != "" {
 			body = redactSecret(body, secret)
 		}

@@ -83,7 +83,7 @@ func (s *tokenStore) fail(err error) {
 // token returns the stored token, or requests a new one if there is none or it
 // is about to expire.
 func (c *Client) token(ctx context.Context) (string, error) {
-	s := c.tokens
+	s := &c.hidden().tokens
 	s.mu.Lock()
 	if s.value != "" && (s.expires.IsZero() || time.Until(s.expires) > renewBefore) {
 		defer s.mu.Unlock()
@@ -117,7 +117,8 @@ type tokenWire struct {
 }
 
 func (c *Client) requestToken(ctx context.Context, call *tokenCall) {
-	timeout := c.http.Timeout
+	s := c.hidden()
+	timeout := s.http.Timeout
 	if timeout <= 0 {
 		timeout = defaultTimeout
 	}
@@ -125,30 +126,35 @@ func (c *Client) requestToken(ctx context.Context, call *tokenCall) {
 	defer cancel()
 
 	r := tokenRequest
-	r.body = map[string]string{"api_key": c.apiKey, "secret": c.apiSecret}
+	r.body = map[string]string{"api_key": s.apiKey, "secret": s.apiSecret}
 	var out envelope[tokenWire]
 	err := c.do(ctx, r, &out)
 
+	// The body of a failure may hold a valid token.
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		apiErr.Body = nil
+	}
 	var decodeErr *DecodeError
 	if errors.As(err, &decodeErr) {
-		decodeErr.Body = nil // It may hold a valid token.
+		decodeErr.Body = nil
 	}
 	if err == nil && (out.Data.Token == "" || !isHeaderSafe(out.Data.Token)) {
 		err = r.wrap(errors.New("response has no valid token"))
 	}
 
-	c.tokens.mu.Lock()
-	defer c.tokens.mu.Unlock()
+	s.tokens.mu.Lock()
+	defer s.tokens.mu.Unlock()
 	if err != nil {
 		call.err = fmt.Errorf("%w: %w", errToken, err)
-		c.tokens.fail(err)
+		s.tokens.fail(err)
 	} else {
 		call.token = out.Data.Token
-		c.tokens.value = call.token
-		c.tokens.expires = tokenExpiry(call.token, time.Now())
-		c.tokens.proven = false
+		s.tokens.value = call.token
+		s.tokens.expires = tokenExpiry(call.token, time.Now())
+		s.tokens.proven = false
 	}
-	c.tokens.pending = nil
+	s.tokens.pending = nil
 	close(call.done)
 }
 

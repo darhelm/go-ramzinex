@@ -51,13 +51,13 @@ func TestNewClientZeroOptions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.baseURL != DefaultBaseURL || c.marketDataURL != DefaultMarketDataURL {
-		t.Errorf("got URLs %q and %q", c.baseURL, c.marketDataURL)
+	if c.hidden().baseURL != DefaultBaseURL || c.hidden().marketDataURL != DefaultMarketDataURL {
+		t.Errorf("got URLs %q and %q", c.hidden().baseURL, c.hidden().marketDataURL)
 	}
-	if c.http.Timeout != 10*time.Second || c.maxRetries != 2 || c.userAgent != "go-ramzinex/"+Version {
-		t.Errorf("got timeout %v, retries %d, user agent %q", c.http.Timeout, c.maxRetries, c.userAgent)
+	if c.hidden().http.Timeout != 10*time.Second || c.maxRetries != 2 || c.userAgent != "go-ramzinex/"+Version {
+		t.Errorf("got timeout %v, retries %d, user agent %q", c.hidden().http.Timeout, c.maxRetries, c.userAgent)
 	}
-	if tr := c.http.Transport.(*http.Transport); tr.MaxIdleConnsPerHost != 32 || tr == http.DefaultTransport {
+	if tr := c.hidden().http.Transport.(*http.Transport); tr.MaxIdleConnsPerHost != 32 || tr == http.DefaultTransport {
 		t.Error("the default transport is not a tuned copy")
 	}
 }
@@ -85,6 +85,7 @@ func TestNewClientBadOptions(t *testing.T) {
 		"key with DEL":          {APIKey: testKey + "\x7f", APISecret: testSecret},
 		"key is not ASCII":      {APIKey: testKey + "é", APISecret: testSecret},
 		"redacted key":          {APIKey: "[redacted]", APISecret: testSecret},
+		"redacted URL":          {BaseURL: "https://a.test/[redacted]"},
 		"redacted secret":       {APIKey: testKey, APISecret: "[redacted]"},
 		"user agent":            {UserAgent: "a\nb"},
 		"negative timeout":      {Timeout: -1},
@@ -135,8 +136,8 @@ func TestCallerHTTPClientUnchanged(t *testing.T) {
 	if own.CheckRedirect != nil || own.Transport != nil || own.Timeout != 3*time.Second {
 		t.Error("the caller's http.Client was changed")
 	}
-	if c.http.Timeout != 3*time.Second {
-		t.Errorf("Timeout replaced the caller's: %v", c.http.Timeout)
+	if c.hidden().http.Timeout != 3*time.Second {
+		t.Errorf("Timeout replaced the caller's: %v", c.hidden().http.Timeout)
 	}
 }
 

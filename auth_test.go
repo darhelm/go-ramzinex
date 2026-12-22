@@ -231,7 +231,7 @@ func TestNewTokenIsNotProven(t *testing.T) {
 func TestAlwaysUnauthorizedEndpoint(t *testing.T) {
 	var c *Client
 	c, srv := newClient(t, func(w http.ResponseWriter, r *http.Request) {
-		c.tokens.accepted(strings.TrimPrefix(r.Header.Get("Authorization2"), "Bearer "), nil) // By another call.
+		c.hidden().tokens.accepted(strings.TrimPrefix(r.Header.Get("Authorization2"), "Bearer "), nil) // By another call.
 		w.WriteHeader(http.StatusUnauthorized)
 	})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -279,6 +279,32 @@ func TestLoginNeverRepeatedAtOnce(t *testing.T) {
 }
 
 // One caller giving up must not fail the others that share its token request.
+// The body of a failed login may hold a token.
+func TestFailedLoginHidesBody(t *testing.T) {
+	for _, r := range []http.HandlerFunc{
+		reply(200, `{"status":2,"description":"no","data":{"token":"fresh-token"}}`),
+		reply(400, `{"status":2,"description":"no","data":{"token":"fresh-token"}}`),
+		reply(200, `{"status":0,"data":{"token":"fresh-token"}`),
+	} {
+		c := clientFor(t, r)
+		_, err := c.Balances(t.Context())
+		var apiErr *APIError
+		var decodeErr *DecodeError
+		switch {
+		case errors.As(err, &apiErr):
+			if apiErr.Body != nil || apiErr.Code != "2" || apiErr.Message != "no" {
+				t.Errorf("got %+v", apiErr)
+			}
+		case errors.As(err, &decodeErr):
+			if decodeErr.Body != nil {
+				t.Errorf("got %+v", decodeErr)
+			}
+		default:
+			t.Errorf("got %v", err)
+		}
+	}
+}
+
 func TestCanceledCallerDoesNotFailLogin(t *testing.T) {
 	started, release := make(chan struct{}), make(chan struct{})
 	c := clientFor(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

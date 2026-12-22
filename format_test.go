@@ -20,8 +20,11 @@ func TestFormattingHidesSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.tokens.value = testToken
+	c.hidden().tokens.value = testToken
 	invalid := Options{BaseURL: "https://user:hunter2@127.0.0.1:x", MarketDataURL: "https://127.0.0.1?key=hunter2"}
+	noScheme := Options{BaseURL: "user:hunter2@127.0.0.1", MarketDataURL: "//user:hunter2@127.0.0.1"}
+	tokens := Options{BaseURL: "https://hunter2@127.0.0.1", MarketDataURL: "https://127.0.0.1#hunter2"}
+	path := Options{BaseURL: "https://127.0.0.1/hunter2", MarketDataURL: "127.0.0.1/user:hunter2@x"}
 
 	type holder struct {
 		c *Client
@@ -29,7 +32,7 @@ func TestFormattingHidesSecrets(t *testing.T) {
 		O Options
 	}
 	values := map[string]any{
-		"options": opts, "options pointer": &opts, "invalid options": invalid, "client": c,
+		"options": opts, "options pointer": &opts, "invalid options": invalid, "no scheme": noScheme, "tokens": tokens, "path": path, "client": c,
 		"in a struct": holder{c, c, opts}, "in a list": []any{c, opts, &opts},
 	}
 	for name, value := range values {
@@ -53,11 +56,6 @@ func TestFormattingHidesSecrets(t *testing.T) {
 			}
 		}
 	}
-	// Without the methods, as for a client that is copied into a private field.
-	type bare Client
-	if text := fmt.Sprintf("%+v %#v", (*bare)(c), (*bare)(c)); strings.Contains(text, testKey) || strings.Contains(text, testSecret) || strings.Contains(text, testToken) || strings.Contains(text, "hunter2") {
-		t.Errorf("the fields show a secret: %s", text)
-	}
 
 	if got := opts.String(); !strings.Contains(got, "APIKey:[redacted]") || !strings.Contains(got, "127.0.0.1") || !strings.Contains(got, "UserAgent:agent") {
 		t.Errorf("got %s", got)
@@ -65,11 +63,59 @@ func TestFormattingHidesSecrets(t *testing.T) {
 	if got := (Options{}).String(); strings.Contains(got, "redacted") {
 		t.Errorf("empty options: %s", got)
 	}
-	if got := fmt.Sprint(c); got != "ramzinex.Client(https://user:xxxxx@127.0.0.1)" {
+	if got := fmt.Sprint(c); got != "ramzinex.Client(https://127.0.0.1/[redacted])" {
 		t.Errorf("got %s", got)
 	}
 	if got := fmt.Sprint((*Client)(nil)); got != "ramzinex.Client(nil)" {
 		t.Errorf("got %s", got)
+	}
+}
+
+type secretTransport struct{ password string }
+
+func (*secretTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, http.ErrNotSupported
+}
+
+// The methods of Client do not work for a copy, nor in a private field.
+func TestFormattingCopyHidesSecrets(t *testing.T) {
+	c, err := NewClient(Options{
+		BaseURL: "https://user:hunter2@127.0.0.1", MarketDataURL: "https://user:hunter2@127.0.0.2",
+		APIKey: testKey, APISecret: testSecret, HTTPClient: &http.Client{Transport: &secretTransport{"hunter2"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.hidden().tokens.value = testToken
+	type bare Client
+	type holder struct {
+		copied  Client
+		pointer *Client
+	}
+	for name, value := range map[string]any{
+		"copy": *c, "fields": (*bare)(c), "private field": holder{*c, c}, "pointer to it": &holder{*c, c}, "list": []holder{{*c, c}},
+	} {
+		for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q", "%x", "%d", "%t"} {
+			text := fmt.Sprintf(verb, value)
+			for _, secret := range []string{testKey, testSecret, testToken, "hunter2"} {
+				if strings.Contains(text, secret) || strings.Contains(text, fmt.Sprintf("%x", secret)) {
+					t.Errorf("%s, %s shows %q: %s", name, verb, secret, text)
+				}
+			}
+		}
+	}
+}
+
+func TestHidePassword(t *testing.T) {
+	for raw, want := range map[string]string{
+		"": "", "https://a.test:8443": "https://a.test:8443", "https://a.test/": "https://a.test/",
+		"https://a.test/api": "https://a.test/[redacted]", "https://u:p@a.test": "https://a.test/[redacted]",
+		"https://a.test?x": "https://a.test/[redacted]", "https://a.test#x": "https://a.test/[redacted]",
+		"u:p@a.test": "[invalid URL]", "//u:p@a.test": "[invalid URL]", "https://a:x": "[invalid URL]",
+	} {
+		if got := hidePassword(raw); got != want {
+			t.Errorf("%q: got %q, want %q", raw, got, want)
+		}
 	}
 }
 

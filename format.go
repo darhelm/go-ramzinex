@@ -5,17 +5,21 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"time"
 )
 
-// secrets is only used through a pointer. Package fmt prints the address of a
-// pointer inside a struct, so a formatted Client never shows them.
+// secrets is only reached through a function. Package fmt prints the address of a
+// function, but follows a pointer if the verb does not fit, such as %s, and it
+// cannot call the methods of a Client that is copied or in a private field.
 type secrets struct {
 	apiKey        string
 	apiSecret     string
 	baseURL       string // The URLs may hold a password.
 	marketDataURL string
+	http          http.Client // It may know the password of a proxy.
+	tokens        tokenStore
 }
 
 // redacted returns the options without the credentials.
@@ -32,8 +36,8 @@ func (o Options) String() string {
 }
 
 // MarshalJSON writes the options without the credentials and HTTPClient. Reading
-// options from JSON is not affected, but [NewClient] refuses a credential that was
-// written by this method.
+// options from JSON is not affected, but [NewClient] refuses credentials and URLs in
+// which this method has hidden something.
 //
 // A struct that embeds Options inherits this method, so its own fields are not
 // written. Use a named field instead.
@@ -58,7 +62,7 @@ func (c *Client) String() string {
 	if c == nil {
 		return "ramzinex.Client(nil)"
 	}
-	return "ramzinex.Client(" + hidePassword(c.baseURL) + ")"
+	return "ramzinex.Client(" + hidePassword(c.hidden().baseURL) + ")"
 }
 
 // Format writes [Client.String] for every verb.
@@ -76,16 +80,19 @@ func hide(secret string) string {
 	return redactedText
 }
 
+// hidePassword returns the scheme and host of a URL, with a placeholder for the
+// rest, any part of which can hold a password.
 func hidePassword(raw string) string {
 	if raw == "" {
 		return ""
 	}
 	u, err := url.Parse(raw)
-	if err != nil {
+	if err != nil || u.Scheme == "" || u.Host == "" {
 		return "[invalid URL]"
 	}
-	if u.RawQuery != "" {
-		u.RawQuery = redactedText
+	short := u.Scheme + "://" + u.Host
+	if raw == short || raw == short+"/" {
+		return raw
 	}
-	return u.Redacted()
+	return short + "/" + redactedText
 }
