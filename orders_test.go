@@ -156,21 +156,17 @@ func TestWriteOutcome(t *testing.T) {
 		{"negative ID", reply(500, `{"data":{"order_id":-5}}`), true, 500, 0},
 		{"huge ID", reply(500, `{"data":{"order_id":99999999999999999999}}`), true, 500, 0},
 	} {
-		c, srv := newClient(t, tt.respond, func(o *Options) { o.MaxRetries = 3 })
-		if tt.name == "too large" {
-			tt.status = 200
-		}
 		for _, e := range endpoints {
 			if e.read {
 				continue
 			}
-			before := srv.count()
+			c, srv := newClient(t, tt.respond, func(o *Options) { o.MaxRetries = 3 })
 			err := e.call(t.Context(), c)
 			if err == nil {
 				t.Errorf("%s, %s: no error", e.name, tt.name)
 				continue
 			}
-			if n := srv.count() - before; n != 1 {
+			if n := srv.count(); n != 1 {
 				t.Errorf("%s, %s: sent %d times", e.name, tt.name, n)
 			}
 			var outcome *OutcomeError
@@ -344,6 +340,16 @@ func TestOrdersRetried(t *testing.T) {
 			t.Errorf("got %+v", s.calls)
 		}
 	})
+}
+
+func TestOrderIsTheRequestedOne(t *testing.T) {
+	c, _ := newClient(t, reply(200, `{"status":0,"data":`+orderRow(1, 11, SideBuy, 1)+`}`))
+	if got, err := c.Order(t.Context(), 1); err != nil || got.ID != 1 {
+		t.Errorf("got %+v, %v", got, err)
+	}
+	if got, err := c.Order(t.Context(), 2); err == nil || got != nil {
+		t.Errorf("got %+v, want an error", got)
+	}
 }
 
 func orderRow(id, pair int, side string, state int) string {

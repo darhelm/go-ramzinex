@@ -38,8 +38,9 @@ func TestEndpointTableIsComplete(t *testing.T) {
 		listed[e.name] = true
 	}
 	typ := reflect.TypeFor[*Client]()
+	other := map[string]bool{"Format": true, "LogValue": true, "String": true}
 	for i := range typ.NumMethod() {
-		if name := typ.Method(i).Name; !listed[name] {
+		if name := typ.Method(i).Name; !listed[name] && !other[name] {
 			t.Errorf("method %s is not in the endpoints table", name)
 		}
 	}
@@ -66,6 +67,11 @@ func TestNewClientBadOptions(t *testing.T) {
 		"relative BaseURL":      {BaseURL: "api.ramzinex.ir"},
 		"BaseURL scheme":        {BaseURL: "ftp://127.0.0.1"},
 		"BaseURL with query":    {BaseURL: "https://127.0.0.1/?a=1"},
+		"BaseURL with ?":        {BaseURL: "https://127.0.0.1?"},
+		"BaseURL with #":        {BaseURL: "https://127.0.0.1#"},
+		"BaseURL with fragment": {BaseURL: "https://127.0.0.1/#a"},
+		"MarketDataURL with ?":  {MarketDataURL: "https://127.0.0.1/?"},
+		"MarketDataURL with #":  {MarketDataURL: "https://127.0.0.1/#"},
 		"unparsable BaseURL":    {BaseURL: "https://127.0.0.1:x"},
 		"MarketDataURL":         {MarketDataURL: "nope"},
 		"key without secret":    {APIKey: testKey},
@@ -208,13 +214,15 @@ func TestRetryAfterHonoured(t *testing.T) {
 			t.Errorf("waited %v, error %v", waited, err)
 		}
 	})
-	inBubble(t, 0, limited("3600"), func(t *testing.T, c *Client, s *server) {
-		start := time.Now()
-		_, err := c.BestPrice(t.Context(), 11, SideBuy)
-		if !errors.Is(err, ErrRateLimited) || time.Since(start) != 0 || s.count() != 1 {
-			t.Errorf("got %v after %v and %d requests", err, time.Since(start), s.count())
-		}
-	})
+	for _, tooLong := range []string{"61", "3600", "99999999999", "99999999999999999999", "Fri, 31 Dec 9999 23:59:59 GMT"} {
+		inBubble(t, 0, limited(tooLong), func(t *testing.T, c *Client, s *server) {
+			start := time.Now()
+			_, err := c.BestPrice(t.Context(), 11, SideBuy)
+			if !errors.Is(err, ErrRateLimited) || time.Since(start) != 0 || s.count() != 1 {
+				t.Errorf("%s: got %v after %v and %d requests", tooLong, err, time.Since(start), s.count())
+			}
+		})
+	}
 }
 
 func TestRetryDelay(t *testing.T) {
@@ -234,7 +242,9 @@ func TestRetryDelay(t *testing.T) {
 		"":  0,
 		"5": 5 * time.Second,
 		now.Add(9 * time.Second).Format(http.TimeFormat): 9 * time.Second,
-		"soon": 0,
+		"soon": 0, "-5": 0, "-99999999999999999999": 0,
+		"60": time.Minute, "61": maxRetryAfter + time.Second,
+		"99999999999": maxRetryAfter + time.Second, "99999999999999999999": maxRetryAfter + time.Second,
 	} {
 		if got := retryAfter(value, now); got != want {
 			t.Errorf("Retry-After %q: got %v, want %v", value, got, want)
@@ -248,15 +258,26 @@ func TestContextCancelStopsRetry(t *testing.T) {
 		w.WriteHeader(429)
 	}
 	inBubble(t, 0, limited, func(t *testing.T, c *Client, s *server) {
-		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-		defer cancel()
+		ctx, cancel := context.WithCancel(t.Context())
+		time.AfterFunc(time.Second, cancel)
 		start := time.Now()
 		_, err := c.Markets(ctx)
-		if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, ErrRateLimited) {
-			t.Errorf("got %v, want the deadline and the last failure", err)
+		if !errors.Is(err, context.Canceled) || !errors.Is(err, ErrRateLimited) {
+			t.Errorf("got %v, want the cancellation and the last failure", err)
 		}
 		if s.count() != 1 || time.Since(start) != time.Second {
 			t.Errorf("%d requests in %v", s.count(), time.Since(start))
+		}
+	})
+	// A wait that would pass the deadline is not started.
+	inBubble(t, 0, limited, func(t *testing.T, c *Client, s *server) {
+		for timeout, want := range map[time.Duration]time.Duration{29 * time.Second: 0, 30 * time.Second: 0, 31 * time.Second: 30 * time.Second} {
+			ctx, cancel := context.WithTimeout(t.Context(), timeout)
+			start := time.Now()
+			if _, err := c.Markets(ctx); !errors.Is(err, ErrRateLimited) || time.Since(start) != want {
+				t.Errorf("%v: got %v after %v, want %v", timeout, err, time.Since(start), want)
+			}
+			cancel()
 		}
 	})
 }

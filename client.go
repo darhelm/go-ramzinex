@@ -67,15 +67,11 @@ type Options struct {
 // Client calls the Ramzinex API. Create it with [NewClient] and share it: it is
 // safe for concurrent use.
 type Client struct {
-	http          http.Client
-	baseURL       string
-	marketDataURL string
-	userAgent     string
-	maxRetries    int
-
-	apiKey    string
-	apiSecret string
-	tokens    tokenStore
+	*secrets
+	tokens     *tokenStore
+	http       http.Client
+	userAgent  string
+	maxRetries int
 }
 
 // NewClient returns a client for opts. It sends no requests.
@@ -104,12 +100,10 @@ func NewClient(opts Options) (*Client, error) {
 	}
 
 	c := &Client{
-		baseURL:       baseURL,
-		marketDataURL: marketDataURL,
-		userAgent:     opts.UserAgent,
-		maxRetries:    max(opts.MaxRetries, 0),
-		apiKey:        opts.APIKey,
-		apiSecret:     opts.APISecret,
+		secrets:    &secrets{opts.APIKey, opts.APISecret, baseURL, marketDataURL},
+		tokens:     &tokenStore{},
+		userAgent:  opts.UserAgent,
+		maxRetries: max(opts.MaxRetries, 0),
 	}
 	if opts.MaxRetries == 0 {
 		c.maxRetries = defaultMaxRetries
@@ -134,8 +128,8 @@ func checkURL(name, raw, fallback string) (string, error) {
 		return fallback, nil
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" && u.Scheme != "http" || u.Host == "" || u.RawQuery != "" || u.Fragment != "" {
-		return "", fmt.Errorf("ramzinex: %s must be an http or https URL without a query", name)
+	if err != nil || u.Scheme != "https" && u.Scheme != "http" || u.Host == "" || strings.ContainsAny(raw, "?#") {
+		return "", fmt.Errorf("ramzinex: %s must be an http or https URL without a query or fragment", name)
 	}
 	return strings.TrimRight(raw, "/"), nil
 }
@@ -212,15 +206,17 @@ func (c *Client) do(ctx context.Context, r request, out payload) error {
 		}
 		header, err := c.send(ctx, r, body, token, out)
 		if err == nil {
+			c.tokens.accepted(token, nil)
 			return nil
 		}
 		if r.private && errors.Is(err, ErrUnauthorized) {
 			// The next call gets a new token. A read is repeated once with it.
-			c.tokens.discard(token)
-			if r.retry && !renewed {
+			if c.tokens.rejected(token, err) && r.retry && !renewed {
 				renewed = true
 				continue
 			}
+		} else if r.private {
+			c.tokens.accepted(token, err)
 		}
 		if !r.retry || attempt >= c.maxRetries || ctx.Err() != nil || !temporary(err) {
 			return err
@@ -228,6 +224,9 @@ func (c *Client) do(ctx context.Context, r request, out payload) error {
 		wait, ok := retryDelay(attempt, header)
 		if !ok {
 			return err
+		}
+		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= wait {
+			return err // There is no time for another attempt.
 		}
 		attempt++
 
@@ -360,7 +359,9 @@ func retryDelay(attempt int, header http.Header) (time.Duration, bool) {
 }
 
 func retryAfter(value string, now time.Time) time.Duration {
-	if seconds, err := strconv.ParseInt(value, 10, 32); err == nil {
+	seconds, err := strconv.ParseInt(value, 10, 64)
+	if err == nil || errors.Is(err, strconv.ErrRange) { // Then seconds is the limit of int64.
+		seconds = min(max(seconds, 0), int64(maxRetryAfter/time.Second)+1)
 		return time.Duration(seconds) * time.Second
 	}
 	if at, err := http.ParseTime(value); err == nil {

@@ -300,6 +300,9 @@ func (c *Client) Order(ctx context.Context, orderID int64) (*Order, error) {
 	if err := c.do(ctx, privateRead(fmt.Sprintf("/v1.0/exchange/users/me/orders2/%d", orderID)), &out); err != nil {
 		return nil, err
 	}
+	if out.Data.ID != orderID {
+		return nil, fmt.Errorf("ramzinex: asked for order %d, got order %d", orderID, out.Data.ID)
+	}
 	order := out.Data.order()
 	return &order, nil
 }

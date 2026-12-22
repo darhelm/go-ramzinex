@@ -19,13 +19,22 @@ var errToken = errors.New("ramzinex: cannot get a private token")
 // renewBefore is how long before its expiry a token is replaced.
 const renewBefore = 30 * time.Second
 
+// loginCooldown is how long no new token is requested after a failed request, or
+// after a new token was rejected. Private calls fail with the same error
+// meanwhile, instead of each sending the credentials again.
+const loginCooldown = 5 * time.Second
+
 // tokenStore holds the private token. Concurrent calls that need a new one
 // share a single token request.
 type tokenStore struct {
 	mu      sync.Mutex
 	value   string
 	expires time.Time // Zero if unknown.
+	proven  bool      // The API has accepted value.
 	pending *tokenCall
+
+	retryAt time.Time // No token request before.
+	lastErr error
 }
 
 type tokenCall struct {
@@ -34,25 +43,57 @@ type tokenCall struct {
 	err   error
 }
 
-// discard forgets token unless it has already been replaced.
-func (s *tokenStore) discard(token string) {
+// accepted records that a call with token was answered with err or a success.
+func (s *tokenStore) accepted(token string, err error) {
+	var apiErr *APIError
+	if err != nil && !errors.As(err, &apiErr) {
+		return // Perhaps no answer from the API at all.
+	}
+	if token == "" || err != nil && apiErr.StatusCode != http.StatusOK {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.value == token {
-		s.value, s.expires = "", time.Time{}
+		s.proven = true
 	}
+}
+
+// rejected forgets token unless it has already been replaced, and reports
+// whether another one may be requested now. If the API never accepted the token,
+// a new one is hardly better.
+func (s *tokenStore) rejected(token string, err error) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.value == token {
+		if !s.proven {
+			var apiErr *APIError
+			errors.As(err, &apiErr) // Only the cause: err may be an OutcomeError.
+			s.fail(fmt.Errorf("a new token was rejected: %w", apiErr))
+		}
+		s.value, s.expires, s.proven = "", time.Time{}, false
+	}
+	return time.Now().After(s.retryAt)
+}
+
+func (s *tokenStore) fail(err error) {
+	s.retryAt, s.lastErr = time.Now().Add(loginCooldown), err
 }
 
 // token returns the stored token, or requests a new one if there is none or it
 // is about to expire.
 func (c *Client) token(ctx context.Context) (string, error) {
-	s := &c.tokens
+	s := c.tokens
 	s.mu.Lock()
 	if s.value != "" && (s.expires.IsZero() || time.Until(s.expires) > renewBefore) {
 		defer s.mu.Unlock()
 		return s.value, nil
 	}
 	call := s.pending
+	if call == nil && !time.Now().After(s.retryAt) {
+		defer s.mu.Unlock()
+		return "", fmt.Errorf("%w, next attempt in %v: %w", errToken, time.Until(s.retryAt).Round(time.Millisecond), s.lastErr)
+	}
 	if call == nil {
 		call = &tokenCall{done: make(chan struct{})}
 		s.pending = call
@@ -100,10 +141,12 @@ func (c *Client) requestToken(ctx context.Context, call *tokenCall) {
 	defer c.tokens.mu.Unlock()
 	if err != nil {
 		call.err = fmt.Errorf("%w: %w", errToken, err)
+		c.tokens.fail(err)
 	} else {
 		call.token = out.Data.Token
 		c.tokens.value = call.token
 		c.tokens.expires = tokenExpiry(call.token, time.Now())
+		c.tokens.proven = false
 	}
 	c.tokens.pending = nil
 	close(call.done)

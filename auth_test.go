@@ -135,37 +135,103 @@ func TestExpiredTokenRenewed(t *testing.T) {
 	}
 }
 
-func TestUnauthorizedReadGivesUp(t *testing.T) {
-	c, srv := newClient(t, reply(401, ``))
-	if _, err := c.Balances(t.Context()); !errors.Is(err, ErrUnauthorized) {
-		t.Errorf("got %v", err)
-	}
-	if srv.count() != 2 || srv.logins != 2 {
-		t.Errorf("%d reads and %d logins, want 2 and 2", srv.count(), srv.logins)
+// If even new tokens are rejected, calls must not log in again and again.
+func TestRejectedTokensCooldown(t *testing.T) {
+	inBubble(t, 0, reply(401, ``), func(t *testing.T, c *Client, s *server) {
+		calls := func(want int) {
+			t.Helper()
+			for range 10 {
+				if _, err := c.Balances(t.Context()); !errors.Is(err, ErrUnauthorized) {
+					t.Errorf("got %v", err)
+				}
+				_, err := c.PlaceOrder(t.Context(), validOrder)
+				if !errors.Is(err, ErrUnauthorized) || errors.Is(err, ErrOutcomeUnknown) {
+					t.Errorf("got %v", err)
+				}
+			}
+			if s.logins != want || s.count() != want {
+				t.Errorf("%d logins and %d calls, want %d of each", s.logins, s.count(), want)
+			}
+		}
+		calls(1)
+		time.Sleep(loginCooldown)
+		calls(1)
+		time.Sleep(time.Millisecond)
+		calls(2)
+	})
+}
+
+// A write whose 401 names an order is not certain. The calls refused after it
+// were never sent, so they are.
+func TestCooldownIsNotUnknown(t *testing.T) {
+	inBubble(t, 0, reply(401, `{"data":{"order_id":5}}`), func(t *testing.T, c *Client, s *server) {
+		_, first := c.PlaceOrder(t.Context(), validOrder)
+		_, second := c.PlaceOrder(t.Context(), validOrder)
+		if !errors.Is(first, ErrOutcomeUnknown) || errors.Is(second, ErrOutcomeUnknown) || !errors.Is(second, ErrUnauthorized) || s.count() != 1 {
+			t.Errorf("got %v, then %v, after %d calls", first, second, s.count())
+		}
+	})
+}
+
+// A token that has worked is replaced at once.
+func TestProvenTokenRenewedAtOnce(t *testing.T) {
+	ok, refused := reply(200, `{"status":0,"data":1}`), reply(200, `{"status":-1}`)
+	revoked, down := reply(401, ``), reply(503, ``)
+	for name, tt := range map[string]struct {
+		replies []http.HandlerFunc
+		logins  int
+	}{
+		"after a success":         {[]http.HandlerFunc{ok, revoked, ok}, 2},
+		"after a refusal":         {[]http.HandlerFunc{refused, revoked, ok}, 2},
+		"revoked again and again": {[]http.HandlerFunc{ok, revoked, ok, revoked, ok}, 3},
+		"not after a 503":         {[]http.HandlerFunc{down, revoked}, 1},
+		"new one rejected":        {[]http.HandlerFunc{ok, revoked, revoked}, 2},
+	} {
+		inBubble(t, -1, sequence(tt.replies...), func(t *testing.T, c *Client, s *server) {
+			for range len(tt.replies) + 2 {
+				_, _ = c.TotalBalance(t.Context(), 9)
+			}
+			if s.logins != tt.logins {
+				t.Errorf("%s: %d logins, want %d", name, s.logins, tt.logins)
+			}
+		})
 	}
 }
 
-func TestLoginNeverRetried(t *testing.T) {
+func TestLoginNeverRepeatedAtOnce(t *testing.T) {
 	for name, h := range map[string]http.HandlerFunc{
 		"503": reply(503, ""), "401": reply(401, ""), "rejected": reply(200, `{"status":-1}`), "empty token": reply(200, `{"status":0,"data":{"token":""}}`),
 	} {
-		var n atomic.Int32
-		c := clientFor(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != tokenPath {
-				t.Errorf("%s: %s was called without a token", name, r.URL.Path)
+		synctest.Test(t, func(t *testing.T) {
+			logins := 0
+			c, err := NewClient(Options{
+				BaseURL: "http://127.0.0.1", APIKey: testKey, APISecret: testSecret, MaxRetries: 5,
+				HTTPClient: &http.Client{Transport: inMemory{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path != tokenPath {
+						t.Errorf("%s: %s was called without a token", name, r.URL.Path)
+					}
+					logins++
+					h(w, r)
+				})}},
+			})
+			if err != nil {
+				t.Fatal(err)
 			}
-			n.Add(1)
-			h(w, r)
-		}), func(o *Options) { o.MaxRetries = 5 })
-		if _, err := c.PlaceOrder(t.Context(), validOrder); !errors.Is(err, errToken) {
-			t.Errorf("%s: got %v", name, err)
-		}
-		if n.Load() != 1 {
-			t.Errorf("%s: %d token requests, want 1", name, n.Load())
-		}
-		if _, err := c.Balances(t.Context()); err == nil || n.Load() != 2 {
-			t.Errorf("%s: a failed login was remembered", name)
-		}
+			for want := 1; want <= 2; want++ {
+				for range 5 {
+					if _, err := c.PlaceOrder(t.Context(), validOrder); !errors.Is(err, errToken) || errors.Is(err, ErrOutcomeUnknown) {
+						t.Errorf("%s: got %v", name, err)
+					}
+					if _, err := c.Balances(t.Context()); !errors.Is(err, errToken) {
+						t.Errorf("%s: got %v", name, err)
+					}
+				}
+				if logins != want {
+					t.Errorf("%s: %d token requests, want %d", name, logins, want)
+				}
+				time.Sleep(loginCooldown + time.Millisecond)
+			}
+		})
 	}
 }
 
@@ -193,6 +259,9 @@ func TestCanceledCallerDoesNotFailLogin(t *testing.T) {
 	close(release)
 	if err := <-second; err != nil {
 		t.Errorf("other caller: got %v", err)
+	}
+	if _, err := c.TotalBalance(t.Context(), 9); err != nil { // No cooldown.
+		t.Errorf("next call: got %v", err)
 	}
 }
 
