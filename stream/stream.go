@@ -36,6 +36,12 @@ const handshakeTimeout = 10 * time.Second
 // ErrClosed is returned after [Client.Close].
 var ErrClosed = errors.New("ramzinex: stream is closed")
 
+// ErrMessagesLost is passed to [Options.OnError] if the server could not send the
+// messages of a subscription that were missed. The next ones arrive as usual, but
+// that can take long in a quiet market: read the current state with
+// [ramzinex.Client.OrderBook] or [ramzinex.Client.Trades].
+var ErrMessagesLost = errors.New("messages may have been lost")
+
 var errNotAccepted = errors.New("the connection ended before the server accepted it")
 
 // Options configures a [Client]. The zero value works.

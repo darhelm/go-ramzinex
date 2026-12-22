@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 
 	"github.com/centrifugal/centrifuge-go"
@@ -12,15 +13,14 @@ import (
 	"github.com/darhelm/go-ramzinex/internal/wire"
 )
 
-// minUnsubscribeCode is the first code of those with which a server ends a
-// subscription that it had accepted.
-const minUnsubscribeCode = 2000
-
 // Subscription is one subscribed channel.
 type Subscription struct {
-	client *Client
-	sub    *centrifuge.Subscription
-	ended  atomic.Bool
+	client  *Client
+	channel string
+	ended   atomic.Bool
+
+	mu  sync.Mutex
+	sub *centrifuge.Subscription // Replaced if the server refuses every position.
 }
 
 // SubscribeOrderBook calls handler with the whole order book of a market, up to
@@ -76,32 +76,11 @@ func subscribe[T any](c *Client, kind string, pairID int64, handler func(T), dec
 	if c.is(closed) {
 		return nil, ErrClosed
 	}
-	channel := fmt.Sprintf("%s:%d", kind, pairID)
-	s := &Subscription{client: c}
-	asked := false
-	sub, err := c.conn().NewSubscription(channel, centrifuge.SubscriptionConfig{
-		// Asking to recover from the start makes the server send the latest
-		// message at once. Without it, nothing arrives until the next change,
-		// which can take hours in a quiet market.
-		//
-		// The library asks again only if the server refuses the last position
-		// (error 112), and does not report that. The exchange has not done so.
-		GetState: func(centrifuge.SubscriptionGetStateEvent) (centrifuge.StreamPosition, error) {
-			if asked {
-				s.fail(fmt.Errorf("%s: the server cannot continue from the last message, some may be lost", channel))
-			}
-			asked = true
-			return centrifuge.StreamPosition{}, nil
-		},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("ramzinex: subscribe to %s: %w", channel, err)
-	}
-	s.sub = sub
-	sub.OnPublication(func(e centrifuge.PublicationEvent) {
-		value, err := decode(e.Data)
+	s := &Subscription{client: c, channel: fmt.Sprintf("%s:%d", kind, pairID)}
+	receive := func(data []byte) {
+		value, err := decode(data)
 		if err != nil {
-			s.fail(fmt.Errorf("%s: cannot read message: %w", channel, err))
+			s.fail(fmt.Errorf("cannot read message: %w", err))
 			return
 		}
 		c.call(func() {
@@ -109,26 +88,103 @@ func subscribe[T any](c *Client, kind string, pairID int64, handler func(T), dec
 				handler(value)
 			}
 		})
-	})
-	sub.OnError(func(e centrifuge.SubscriptionErrorEvent) {
-		s.fail(fmt.Errorf("%s: %w", channel, e.Error))
-	})
-	sub.OnUnsubscribed(func(e centrifuge.UnsubscribedEvent) {
-		// Lower codes follow a call of OnError, Unsubscribe or Close.
-		if e.Code >= minUnsubscribeCode {
-			s.fail(fmt.Errorf("%s: subscription ended by the server: %s (code %d)", channel, e.Reason, e.Code))
-		}
-		s.Unsubscribe()
-	})
-	if err := sub.Subscribe(); err != nil {
-		return nil, ErrClosed // Close was called meanwhile.
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.start(receive, true); err != nil {
+		return nil, err
 	}
 	return s, nil
 }
 
+// start subscribes to the channel. If latest is set, it asks for the latest
+// message at once. Without it, nothing arrives until the next change, which can
+// take hours in a quiet market. s.mu must be held.
+func (s *Subscription) start(receive func(data []byte), latest bool) error {
+	var config centrifuge.SubscriptionConfig
+	if latest {
+		// The latest message comes with a request to recover from the start. The
+		// library asks again if the server refuses the last position (error 112).
+		// It would do so for ever, without a report, if the server refused the
+		// start too. The exchange has not refused any so far.
+		asked := false
+		config.GetState = func(centrifuge.SubscriptionGetStateEvent) (centrifuge.StreamPosition, error) {
+			if asked {
+				s.restart(receive)
+			}
+			asked = true
+			return centrifuge.StreamPosition{}, nil
+		}
+	}
+	sub, err := s.client.conn().NewSubscription(s.channel, config)
+	if err != nil {
+		return fmt.Errorf("ramzinex: subscribe to %s: %w", s.channel, err)
+	}
+	s.sub = sub
+
+	// The library calls all of these from one goroutine.
+	var (
+		refusal *centrifuge.Error          // The latest one that was reported.
+		last    *centrifuge.StreamPosition // Of the latest message.
+	)
+	lost := !latest
+	sub.OnSubscribed(func(e centrifuge.SubscribedEvent) {
+		if e.WasRecovering && !e.Recovered && last != nil && (e.StreamPosition == nil || *e.StreamPosition != *last) {
+			lost = true
+		}
+		if lost {
+			s.fail(ErrMessagesLost)
+		}
+		lost, refusal, last = false, nil, e.StreamPosition
+	})
+	sub.OnPublication(func(e centrifuge.PublicationEvent) {
+		if last != nil && e.Offset > 0 {
+			last.Offset = e.Offset
+		}
+		receive(e.Data)
+	})
+	sub.OnError(func(e centrifuge.SubscriptionErrorEvent) {
+		_ = errors.As(e.Error, &refusal)
+		s.fail(e.Error)
+	})
+	sub.OnUnsubscribed(func(e centrifuge.UnsubscribedEvent) {
+		s.mu.Lock()
+		replaced := s.sub != sub
+		s.mu.Unlock()
+		if replaced {
+			return
+		}
+		// A final refusal ends the subscription too, but was reported already.
+		if refusal == nil || refusal.Code != e.Code || refusal.Message != e.Reason {
+			s.fail(fmt.Errorf("subscription ended by the server: %s (code %d)", e.Reason, e.Code))
+		}
+		s.Unsubscribe()
+	})
+	if err := sub.Subscribe(); err != nil {
+		return ErrClosed // Close was called meanwhile.
+	}
+	return nil
+}
+
+// restart replaces the subscription by one that does not ask for old messages.
+func (s *Subscription) restart(receive func(data []byte)) {
+	s.mu.Lock()
+	if s.ended.Load() {
+		s.mu.Unlock()
+		return
+	}
+	s.remove()
+	err := s.start(receive, false)
+	s.mu.Unlock()
+	if err != nil {
+		s.fail(err)
+		s.ended.Store(true)
+	}
+}
+
 func (s *Subscription) fail(err error) {
 	if !s.ended.Load() {
-		s.client.fail(err)
+		s.client.fail(fmt.Errorf("%s: %w", s.channel, err))
 	}
 }
 
@@ -137,6 +193,12 @@ func (s *Subscription) fail(err error) {
 // handler, and more than once.
 func (s *Subscription) Unsubscribe() {
 	s.ended.Store(true)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.remove()
+}
+
+func (s *Subscription) remove() {
 	_ = s.sub.Unsubscribe() // Fails only if the client is closed.
 	_ = s.client.conn().RemoveSubscription(s.sub)
 }

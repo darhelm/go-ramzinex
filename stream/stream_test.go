@@ -288,33 +288,176 @@ func TestTemporaryRefusal(t *testing.T) {
 	none(t, e.errors, "error")
 }
 
-// Error 112 means that the server cannot continue from the last position.
+// A server may end a subscription with any code, or without one. That is always
+// reported, once, and frees the channel.
+func TestUnsubscribedByServer(t *testing.T) {
+	for _, body := range []string{`{}`, `{"code":0,"reason":"gone"}`, `{"code":100,"reason":"internal server error"}`, `{"code":1999}`, `{"code":2000}`, `{"code":2499}`} {
+		s := newServer(t)
+		var asked atomic.Int32
+		s.subscribe = func(string) string {
+			if asked.Add(1) == 1 { // Its report must not hide the one for the end.
+				return `"error":{"code":100,"message":"internal server error","temporary":true}`
+			}
+			return `"subscribe":{}`
+		}
+		c, e := newClient(t, s.url())
+		books := make(chan ramzinex.OrderBook, 8)
+		must(t)(c.SubscribeOrderBook(11, func(b ramzinex.OrderBook) { books <- b }))
+		conn := connect(t, c, s)
+		receive(t, e.errors, "temporary refusal")
+		receive(t, s.commands, "subscribe command")
+		receive(t, s.commands, "second subscribe command")
+		conn.send(push("orderbook:11", bookData, 1))
+		receive(t, books, "order book")
+		conn.send(`{"push":{"channel":"orderbook:11","unsubscribe":` + body + `}}`)
+		if err := receive(t, e.errors, "error"); !strings.Contains(err.Error(), "orderbook:11: subscription ended by the server") {
+			t.Errorf("%s: got %v", body, err)
+		}
+		none(t, e.errors, "second error")
+		waitFor(t, func() bool { // The channel is free again.
+			_, err := c.SubscribeOrderBook(11, func(ramzinex.OrderBook) {})
+			return err == nil
+		})
+		c.Close()
+	}
+}
+
+// If the server cannot go on from any position, the subscription goes on with
+// live messages only, and says so.
 func TestUnrecoverablePosition(t *testing.T) {
 	s := newServer(t)
-	var asked atomic.Int32
-	s.subscribe = func(string) string {
-		if asked.Add(1) <= 2 {
-			return `"error":{"code":112,"message":"unrecoverable position"}`
-		}
-		return `"subscribe":{}`
-	}
+	s.lost.Store(9)
 	c, e := newClient(t, s.url())
 	books := make(chan ramzinex.OrderBook, 8)
-	must(t)(c.SubscribeOrderBook(11, func(b ramzinex.OrderBook) { books <- b }))
+	sub := must(t)(c.SubscribeOrderBook(11, func(b ramzinex.OrderBook) { books <- b }))
 	conn := connect(t, c, s)
-	for range 2 {
-		if err := receive(t, e.errors, "error"); !strings.Contains(err.Error(), "orderbook:11: the server cannot continue") {
-			t.Errorf("got %v", err)
-		}
+	if err := receive(t, e.errors, "error"); !errors.Is(err, ErrMessagesLost) || !strings.Contains(err.Error(), "orderbook:11") {
+		t.Errorf("got %v", err)
 	}
-	for range 3 {
-		if cmd := receive(t, s.commands, "subscribe command"); cmd.Subscribe == nil || cmd.Subscribe.Offset != 0 {
-			t.Errorf("got %+v", cmd)
-		}
-	}
-	conn.send(push("orderbook:11", bookData, 1))
+	conn.send(push("orderbook:11", bookData, 10))
 	receive(t, books, "order book")
+	none(t, e.errors, "second error")
+	if _, err := c.SubscribeOrderBook(11, func(ramzinex.OrderBook) {}); err == nil {
+		t.Error("the channel is not taken")
+	}
+
+	// The same after a reconnection.
+	s.lost.Store(12)
+	_ = conn.ws.NetConn().Close()
+	conn = receive(t, s.conns, "second connection")
+	if err := receive(t, e.errors, "error after the reconnection"); !errors.Is(err, ErrMessagesLost) {
+		t.Errorf("got %v", err)
+	}
+	conn.send(push("orderbook:11", bookData, 13))
+	receive(t, books, "order book after the reconnection")
+
+	// This time nothing was missed.
+	s.lost.Store(13)
+	_ = conn.ws.NetConn().Close()
+	conn = receive(t, s.conns, "third connection")
+	none(t, e.errors, "error without a loss")
+	sub.Unsubscribe()
+	conn.send(push("orderbook:11", bookData, 14))
+	none(t, books, "order book after Unsubscribe")
 	none(t, e.errors, "third error")
+}
+
+// The end of a subscription is reported even if it is refused for the moment.
+func TestUnsubscribedWhileRefused(t *testing.T) {
+	s := newServer(t)
+	s.subscribe = func(string) string {
+		return `"error":{"code":100,"message":"internal server error","temporary":true}`
+	}
+	c, e := newClient(t, s.url())
+	must(t)(c.SubscribeOrderBook(11, func(ramzinex.OrderBook) {}))
+	conn := connect(t, c, s)
+	receive(t, e.errors, "refusal")
+	conn.send(`{"push":{"channel":"orderbook:11","unsubscribe":{"code":2000,"reason":"gone"}}}`)
+	for !strings.Contains(receive(t, e.errors, "error for the end").Error(), "gone") {
+	}
+	none(t, e.errors, "error after the end")
+}
+
+// A subscription that the user has ended does not start anew.
+func TestNoRestartAfterUnsubscribe(t *testing.T) {
+	c, e := newClient(t, "ws://127.0.0.1:1")
+	sub := must(t)(c.SubscribeOrderBook(11, func(ramzinex.OrderBook) {}))
+	sub.Unsubscribe()
+	sub.restart(func([]byte) {}) // As the library may do at the same time.
+	must(t)(c.SubscribeOrderBook(11, func(ramzinex.OrderBook) {}))
+	none(t, e.errors, "error")
+}
+
+// The user may give up while the subscription starts anew.
+func TestUnsubscribeDuringUnrecoverablePosition(t *testing.T) {
+	s := newServer(t)
+	s.lost.Store(9)
+	go func() {
+		for { // The buffer would fill up.
+			select {
+			case <-s.commands:
+			case <-t.Context().Done():
+				return
+			}
+		}
+	}()
+	c, e := newClient(t, s.url())
+	connect(t, c, s)
+	for i := range 40 {
+		sub := must(t)(c.SubscribeOrderBook(int64(i+1), func(ramzinex.OrderBook) {}))
+		time.Sleep(time.Duration(i%8) * 50 * time.Millisecond / 2) // The library waits up to 200 ms.
+		sub.Unsubscribe()
+		must(t)(c.SubscribeOrderBook(int64(i+1), func(ramzinex.OrderBook) {})).Unsubscribe()
+	}
+	for len(e.errors) > 0 {
+		if err := <-e.errors; !errors.Is(err, ErrMessagesLost) {
+			t.Error(err)
+		}
+	}
+}
+
+// After a reconnection, the server tells whether it could send what was missed.
+func TestMessagesLost(t *testing.T) {
+	for name, tt := range map[string]struct {
+		reply string
+		lost  bool
+	}{
+		"lost":           {`"epoch":"17","offset":9,"was_recovering":true`, true},
+		"other epoch":    {`"epoch":"18","offset":6,"was_recovering":true`, true},
+		"nothing missed": {`"epoch":"17","offset":6,"was_recovering":true`, false},
+		"recovered":      {`"epoch":"17","offset":9,"was_recovering":true,"recovered":true,"publications":[{"data":` + bookData + `,"offset":9}]`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := newServer(t)
+			var asked atomic.Int32
+			s.subscribe = func(string) string {
+				if asked.Add(1) == 1 { // Nothing can be lost at the start.
+					return `"subscribe":{"recoverable":true,"positioned":true,"epoch":"17","offset":5,"was_recovering":true}`
+				}
+				return `"subscribe":{"recoverable":true,"positioned":true,` + tt.reply + `}`
+			}
+			c, e := newClient(t, s.url())
+			books := make(chan ramzinex.OrderBook, 8)
+			must(t)(c.SubscribeOrderBook(11, func(b ramzinex.OrderBook) { books <- b }))
+			conn := connect(t, c, s)
+			receive(t, s.commands, "subscribe command")
+			conn.send(push("orderbook:11", bookData, 6))
+			receive(t, books, "order book")
+			none(t, e.errors, "error")
+			_ = conn.ws.NetConn().Close()
+			conn = receive(t, s.conns, "second connection")
+			if tt.lost {
+				if err := receive(t, e.errors, "error"); !errors.Is(err, ErrMessagesLost) || !strings.Contains(err.Error(), "orderbook:11") {
+					t.Errorf("got %v", err)
+				}
+			}
+			receive(t, s.commands, "second subscribe command")
+			conn.send(push("orderbook:11", bookData, 10))
+			receive(t, books, "order book after the reconnection")
+			none(t, e.errors, "error")
+		})
+	}
 }
 
 // A server may end the connection without a code.
