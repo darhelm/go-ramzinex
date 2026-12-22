@@ -240,7 +240,6 @@ func TestSubscriptionEndedByServer(t *testing.T) {
 	if err := receive(t, e.errors, "error"); !strings.Contains(err.Error(), "permission denied") {
 		t.Errorf("got %v", err)
 	}
-	receive(t, e.errors, "error for the end of the subscription")
 	s.subscribe = nil
 	waitFor(t, func() bool { // The channel is free again.
 		_, err := c.SubscribeOrderBook(11, func(ramzinex.OrderBook) {})
@@ -254,6 +253,64 @@ func TestSubscriptionEndedByServer(t *testing.T) {
 			return
 		}
 	}
+}
+
+func TestTemporaryRefusal(t *testing.T) {
+	s := newServer(t)
+	var asked atomic.Int32
+	s.subscribe = func(string) string {
+		if asked.Add(1) == 1 {
+			return `"error":{"code":100,"message":"internal server error","temporary":true}`
+		}
+		return `"subscribe":{}`
+	}
+	c, e := newClient(t, s.url())
+	books := make(chan ramzinex.OrderBook, 8)
+	must(t)(c.SubscribeOrderBook(11, func(b ramzinex.OrderBook) { books <- b }))
+	conn := connect(t, c, s)
+	receive(t, s.commands, "subscribe command")
+	receive(t, s.commands, "second subscribe command")
+	conn.send(push("orderbook:11", bookData, 1))
+	receive(t, books, "order book")
+	none(t, e.errors, "error")
+}
+
+// If a subscription expires, centrifuge-go v0.12.1 reports the missing token
+// while holding the lock of the subscription, and so would block a handler that
+// calls Unsubscribe. The exchange has not sent an expiry so far.
+func TestExpiringSubscriptionDoesNotBlock(t *testing.T) {
+	t.Parallel() // The shortest expiry is one second.
+	s := newServer(t)
+	s.subscribe = func(string) string { return `"subscribe":{"expires":true,"ttl":1}` }
+	c, _ := newClient(t, s.url())
+	expired, returned := make(chan struct{}), make(chan struct{})
+	var sub *Subscription
+	sub = must(t)(c.SubscribeOrderBook(11, func(ramzinex.OrderBook) {
+		<-expired
+		sub.Unsubscribe()
+		close(returned)
+	}))
+	conn := connect(t, c, s)
+	receive(t, s.commands, "subscribe command")
+	conn.send(push("orderbook:11", bookData, 1))
+	time.AfterFunc(1200*time.Millisecond, func() { close(expired) })
+	receive(t, returned, "end of the handler")
+
+	conn.send(`{}`) // The connection still works.
+	for !reflect.DeepEqual(receive(t, s.commands, "pong"), command{}) {
+	}
+}
+
+func TestExpiringConnection(t *testing.T) {
+	t.Parallel()
+	s := newServer(t)
+	s.connect = `"connect":{"client":"29155c4a","expires":true,"ttl":1,"ping":25,"pong":true}`
+	c, e := newClient(t, s.url())
+	connect(t, c, s)
+	if d := receive(t, e.disconnects, "OnDisconnect"); d.Reconnecting {
+		t.Errorf("got %+v", d)
+	}
+	connect(t, c, s) // Connect starts over.
 }
 
 func TestRefusedByServer(t *testing.T) {

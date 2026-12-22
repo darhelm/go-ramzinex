@@ -62,7 +62,8 @@ type Options struct {
 	OnDisconnect func(Disconnect)
 
 	// OnError is called for failed connection attempts, for messages that
-	// cannot be read, which are dropped, and for subscriptions that fail.
+	// cannot be read, which are dropped, and for subscriptions that the server
+	// refuses or ends. A temporary refusal is retried without a call.
 	OnError func(error)
 }
 
@@ -116,6 +117,12 @@ func New(opts Options) (*Client, error) {
 		NetDialContext:     dialUntil(life, opts.Dial),
 		HandshakeTimeout:   handshakeTimeout,
 		MaxServerPingDelay: maxPingDelay,
+
+		// The log is used instead of the OnError callbacks of the client and of
+		// subscriptions. The library (v0.12.1) calls those while holding its
+		// locks if a refresh fails, which blocks handlers for good.
+		LogLevel:   centrifuge.LogLevelDebug,
+		LogHandler: c.onLog,
 	}
 	if opts.Dial != nil {
 		config.Proxy = func(*http.Request) (*url.URL, error) { return nil, nil }
@@ -137,12 +144,6 @@ func New(opts Options) (*Client, error) {
 	c.conn.OnDisconnected(func(e centrifuge.DisconnectedEvent) {
 		c.setState(idle, fmt.Errorf("refused by the server: %s (code %d)", e.Reason, e.Code))
 		c.disconnected(Disconnect{Code: int(e.Code), Reason: e.Reason})
-	})
-	c.conn.OnError(func(e centrifuge.ErrorEvent) {
-		c.mu.Lock()
-		c.lastErr = e.Error
-		c.mu.Unlock()
-		c.fail(e.Error)
 	})
 	return c, nil
 }
@@ -240,6 +241,20 @@ func (c *Client) handle(f func()) {
 	defer c.handling.Unlock()
 	if !c.isClosed() {
 		f()
+	}
+}
+
+// onLog reports failed connection attempts. It runs on a goroutine of its own.
+func (c *Client) onLog(e centrifuge.LogEntry) {
+	switch e.Message {
+	case "error creating new transport", "error sending connect frame", "connect error":
+		err := errors.New(e.Fields["error"])
+		c.mu.Lock()
+		if c.state == connecting {
+			c.lastErr = err
+		}
+		c.mu.Unlock()
+		c.fail(err)
 	}
 }
 

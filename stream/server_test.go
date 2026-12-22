@@ -23,6 +23,9 @@ type server struct {
 	*httptest.Server
 	t *testing.T
 
+	// connect answers a connect command.
+	connect string
+
 	// subscribe answers a subscribe command. Default: an empty success.
 	subscribe func(channel string) string
 
@@ -49,7 +52,7 @@ type serverConn struct {
 }
 
 func newServer(t *testing.T) *server {
-	s := &server{t: t, conns: make(chan *serverConn, 16), commands: make(chan command, 256)}
+	s := &server{t: t, connect: `"connect":{"client":"29155c4a","ping":25,"pong":true}`, conns: make(chan *serverConn, 16), commands: make(chan command, 256)}
 	s.Server = httptest.NewServer(http.HandlerFunc(s.serve))
 	t.Cleanup(s.Close)
 	return s
@@ -78,7 +81,7 @@ func (s *server) serve(w http.ResponseWriter, r *http.Request) {
 			}
 			switch {
 			case c.Connect != nil:
-				conn.send(fmt.Sprintf(`{"id":%d,"connect":{"client":"29155c4a","ping":25,"pong":true}}`, c.ID))
+				conn.send(fmt.Sprintf(`{"id":%d,%s}`, c.ID, s.connect))
 				s.conns <- conn
 				continue
 			case c.Subscribe != nil:

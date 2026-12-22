@@ -97,9 +97,7 @@ func subscribe[T any](c *Client, kind string, pairID int64, handler func(T), dec
 			}
 		})
 	})
-	sub.OnError(func(e centrifuge.SubscriptionErrorEvent) {
-		s.fail(fmt.Errorf("%s: %w", channel, e.Error))
-	})
+	// OnError is not used: see the log settings in New.
 	sub.OnUnsubscribed(func(e centrifuge.UnsubscribedEvent) {
 		s.fail(fmt.Errorf("%s: subscription ended by the server: %s (code %d)", channel, e.Reason, e.Code))
 		s.Unsubscribe()
