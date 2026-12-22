@@ -23,8 +23,8 @@ type Subscription struct {
 // 50 levels per side, after each change. It can be called before
 // [Client.Connect]. A market can have one order book subscription at a time.
 //
-// The server also sends its stored book at the start, except for some quiet
-// markets. It accepts unknown pair IDs, for which nothing ever arrives.
+// The server also sends the latest book at the start, unless that was minutes
+// ago. It accepts unknown pair IDs, for which nothing ever arrives.
 func (c *Client) SubscribeOrderBook(pairID int64, handler func(ramzinex.OrderBook)) (*Subscription, error) {
 	return subscribe(c, "orderbook", pairID, handler, func(data []byte) (book ramzinex.OrderBook, err error) {
 		var w wire.Book
@@ -43,8 +43,8 @@ func (c *Client) SubscribeOrderBook(pairID int64, handler func(ramzinex.OrderBoo
 // trade IDs to find the new ones. It can be called before [Client.Connect]. A
 // market can have one trades subscription at a time.
 //
-// The server also sends its stored list at the start, except for some quiet
-// markets. It accepts unknown pair IDs, for which nothing ever arrives.
+// The server also sends the latest list at the start, unless that was minutes
+// ago. It accepts unknown pair IDs, for which nothing ever arrives.
 func (c *Client) SubscribeTrades(pairID int64, handler func([]ramzinex.Trade)) (*Subscription, error) {
 	return subscribe(c, "last-trades", pairID, handler, func(data []byte) ([]ramzinex.Trade, error) {
 		var list []wire.Trade
