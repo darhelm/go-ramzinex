@@ -69,6 +69,8 @@ func subscribe[T any](c *Client, kind string, pairID int64, handler func(T), dec
 	if handler == nil {
 		return nil, errors.New("ramzinex: handler is nil")
 	}
+	c.subs.Lock()
+	defer c.subs.Unlock()
 	if c.isClosed() {
 		return nil, ErrClosed
 	}

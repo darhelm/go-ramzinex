@@ -23,7 +23,7 @@ type server struct {
 	*httptest.Server
 	t *testing.T
 
-	// connect answers a connect command.
+	// connect answers a connect command. If it is empty, there is no answer.
 	connect string
 
 	// subscribe answers a subscribe command. Default: an empty success.
@@ -81,7 +81,9 @@ func (s *server) serve(w http.ResponseWriter, r *http.Request) {
 			}
 			switch {
 			case c.Connect != nil:
-				conn.send(fmt.Sprintf(`{"id":%d,%s}`, c.ID, s.connect))
+				if s.connect != "" {
+					conn.send(fmt.Sprintf(`{"id":%d,%s}`, c.ID, s.connect))
+				}
 				s.conns <- conn
 				continue
 			case c.Subscribe != nil:

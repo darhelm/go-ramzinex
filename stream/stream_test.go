@@ -1,9 +1,11 @@
 package stream
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -62,7 +65,7 @@ func TestChannels(t *testing.T) {
 	must(t)(c.SubscribeTrades(12, func(l []ramzinex.Trade) { lists <- l })) // And after.
 	for range 2 {
 		cmd := receive(t, s.commands, "subscribe command")
-		if sub := cmd.Subscribe; sub == nil || !sub.Recover || sub.Channel != "orderbook:11" && sub.Channel != "last-trades:12" {
+		if sub := cmd.Subscribe; sub == nil || !sub.Recover || sub.Offset != 0 || sub.Epoch != "" || sub.Channel != "orderbook:11" && sub.Channel != "last-trades:12" {
 			t.Errorf("got %+v", cmd)
 		}
 	}
@@ -347,6 +350,82 @@ func TestConnectFailure(t *testing.T) {
 	connect(t, c, real) // The client has kept trying.
 }
 
+// The reason for a failed first attempt must be part of the error, also if the
+// server calls it temporary and the client keeps trying.
+func TestConnectTemporaryError(t *testing.T) {
+	s := newServer(t)
+	s.connect = `"error":{"code":100,"message":"internal server error","temporary":true}`
+	c, e := newClient(t, s.url())
+	ctx, cancel := context.WithCancel(t.Context())
+	result := make(chan error, 1)
+	go func() { result <- c.Connect(ctx) }()
+	if err := receive(t, e.errors, "OnError"); !strings.Contains(err.Error(), "internal server error") {
+		t.Errorf("got %v", err)
+	}
+	cancel()
+	if err := receive(t, result, "result of Connect"); !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "internal server error") {
+		t.Errorf("got %v", err)
+	}
+	receive(t, s.conns, "connection")
+	receive(t, s.conns, "second attempt")
+	none(t, e.disconnects, "OnDisconnect")
+}
+
+func TestConnectRefused(t *testing.T) {
+	s := newServer(t)
+	s.connect = `"error":{"code":101,"message":"unauthorized"}`
+	c, _ := newClient(t, s.url())
+	ctx, cancel := context.WithTimeout(t.Context(), wait)
+	defer cancel()
+	if err := c.Connect(ctx); err == nil || ctx.Err() != nil || !strings.Contains(err.Error(), "unauthorized") {
+		t.Errorf("got %v", err)
+	}
+}
+
+// Connect and Close return at once if the server accepts the connection but
+// never answers the handshake, or the connect command after it.
+func TestSilentServer(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+	s := newServer(t)
+	s.connect = ""
+	for name, url := range map[string]string{"handshake": "ws://" + listener.Addr().String(), "connect command": s.url()} {
+		c, _ := newClient(t, url)
+		ctx, cancel := context.WithTimeout(t.Context(), 40*time.Millisecond)
+		start := time.Now()
+		if err := c.Connect(ctx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("%s: got %v", name, err)
+		}
+		cancel()
+		result := make(chan error, 1)
+		go func() { result <- c.Connect(context.Background()) }()
+		c.Close()
+		if err := receive(t, result, "result of Connect"); !errors.Is(err, ErrClosed) {
+			t.Errorf("%s: got %v", name, err)
+		}
+		if took := time.Since(start); took > 2*time.Second { // The library's own limits are 5 and 10 seconds.
+			t.Errorf("%s: took %v", name, took)
+		}
+	}
+}
+
+// A ping that is a little late does not end the connection.
+func TestLatePing(t *testing.T) {
+	t.Parallel()
+	s := newServer(t)
+	s.connect = `"connect":{"client":"29155c4a","ping":1,"pong":true}`
+	c, e := newClient(t, s.url())
+	connect(t, c, s)
+	select {
+	case d := <-e.disconnects:
+		t.Errorf("got %+v", d)
+	case <-time.After(1500 * time.Millisecond):
+	}
+}
+
 func TestDialIgnoresProxy(t *testing.T) {
 	t.Setenv("HTTP_PROXY", "http://127.0.0.1:2")
 	addrs := make(chan string, 8)
@@ -407,6 +486,141 @@ func TestCloseDuringTraffic(t *testing.T) {
 	waitFor(t, func() bool { return connectionGoroutines() <= warmUp })
 }
 
+// Close must neither race with subscribe commands nor wait for a handler that
+// subscribes or closes. The race detector checks the first.
+func TestCloseDuringSubscribe(t *testing.T) {
+	s := newServer(t)
+	go func() {
+		for { // The buffer would fill up.
+			select {
+			case <-s.commands:
+			case <-s.conns:
+			case <-t.Context().Done():
+				return
+			}
+		}
+	}()
+	s.subscribe = func(channel string) string {
+		return `"subscribe":{"recoverable":true,"epoch":"1","offset":7,"positioned":true,"publications":[{"offset":7,"data":` + bookData + `}]}`
+	}
+	for round := range 50 {
+		var c *Client
+		more := func(id int64) {
+			sub, err := c.SubscribeTrades(id, func([]ramzinex.Trade) {})
+			if err != nil && !errors.Is(err, ErrClosed) {
+				t.Error(err)
+			}
+			if err == nil && id%2 == 0 {
+				sub.Unsubscribe()
+			}
+		}
+		c, err := New(Options{
+			URL: s.url(), Dial: dialLoopback,
+			OnConnect: func() { more(100) },
+			OnError:   func(error) { more(101) }, // Trades cannot be read from a book.
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		must(t)(c.SubscribeOrderBook(1, func(ramzinex.OrderBook) {
+			more(200)
+			if round%2 == 0 {
+				c.Close()
+			}
+		}))
+		if err := c.Connect(t.Context()); err != nil && !errors.Is(err, ErrClosed) {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			var wg sync.WaitGroup
+			for i := range 6 {
+				wg.Go(func() { more(int64(i + 2)) })
+			}
+			wg.Go(c.Close)
+			wg.Wait()
+		}()
+		receive(t, done, "end of Close")
+	}
+}
+
+// A handler that subscribes while Close runs elsewhere gets ErrClosed.
+func TestSubscribeInHandlerDuringClose(t *testing.T) {
+	s := newServer(t)
+	inHandler, closed, result := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	c, _ := newClient(t, s.url())
+	must(t)(c.SubscribeOrderBook(11, func(ramzinex.OrderBook) {
+		close(inHandler)
+		<-closed
+		_, err := c.SubscribeTrades(11, func([]ramzinex.Trade) {})
+		result <- err
+	}))
+	conn := connect(t, c, s)
+	receive(t, s.commands, "subscribe command")
+	conn.send(push("orderbook:11", bookData, 1))
+	receive(t, inHandler, "order book")
+	go func() { c.Close(); close(closed) }() // Must not wait for the handler.
+	if err := receive(t, result, "result of the handler"); !errors.Is(err, ErrClosed) {
+		t.Errorf("got %v", err)
+	}
+}
+
+// Unsubscribe may be called while a message waits for its turn.
+func TestUnsubscribeWithMessageWaiting(t *testing.T) {
+	s := newServer(t)
+	inCallback, release := make(chan struct{}), make(chan struct{})
+	c, err := New(Options{URL: s.url(), Dial: dialLoopback, OnError: func(error) { close(inCallback); <-release }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	books := make(chan ramzinex.OrderBook, 1)
+	sub := must(t)(c.SubscribeOrderBook(11, func(b ramzinex.OrderBook) { books <- b }))
+	conn := connect(t, c, s)
+	receive(t, s.commands, "subscribe command")
+	go c.fail(errors.New("busy")) // As for a failed connection attempt.
+	receive(t, inCallback, "OnError")
+	conn.send(push("orderbook:11", bookData, 1))
+	time.Sleep(30 * time.Millisecond) // Until the message waits.
+	sub.Unsubscribe()
+	close(release)
+	none(t, books, "order book after Unsubscribe")
+}
+
+func TestFormattingHidesPassword(t *testing.T) {
+	opts := Options{URL: "wss://user:hunter2@127.0.0.1/ws"}
+	c, err := New(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	type bare Client
+	invalid := Options{URL: "wss://user:hunter2@127.0.0.1:x"}
+	query := Options{URL: "wss://127.0.0.1?token=hunter2"}
+	for name, value := range map[string]any{
+		"options": opts, "pointer": &opts, "invalid": invalid, "query": query, "client": c, "fields": (*bare)(c),
+	} {
+		text := fmt.Sprintf("%v %+v %#v", value, value, value)
+		if name != "fields" { // Without the methods, as for a copy in a private field.
+			text += fmt.Sprintf("%s %q %d", value, value, value)
+			var log bytes.Buffer
+			slog.New(slog.NewTextHandler(&log, nil)).Info("x", "value", value)
+			slog.New(slog.NewJSONHandler(&log, nil)).Info("x", "value", value)
+			text += log.String()
+		}
+		if strings.Contains(text, "hunter2") {
+			t.Errorf("%s shows the password: %s", name, text)
+		}
+	}
+	if got := fmt.Sprint(c); got != "stream.Client(wss://user:xxxxx@127.0.0.1/ws)" {
+		t.Errorf("got %s", got)
+	}
+	if got := fmt.Sprint((*Client)(nil), Options{}); !strings.HasPrefix(got, "stream.Client(nil) {URL: ") {
+		t.Errorf("got %s", got)
+	}
+}
+
 // The library must not be closed while a callback that calls into it is running:
 // it would wait for the callback while holding the lock the callback needs.
 func TestCloseWhileCallbackRuns(t *testing.T) {
@@ -455,10 +669,11 @@ func TestCloseUnused(t *testing.T) {
 
 func TestCloseWhileConnecting(t *testing.T) {
 	before := connectionGoroutines()
-	dialing := make(chan struct{}, 1)
+	dialing, ended := make(chan struct{}, 1), make(chan struct{}, 1)
 	c, err := New(Options{URL: "ws://127.0.0.1:1", Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		dialing <- struct{}{}
 		<-ctx.Done() // Ends when the client is closed.
+		ended <- struct{}{}
 		return nil, ctx.Err()
 	}})
 	if err != nil {
@@ -468,6 +683,7 @@ func TestCloseWhileConnecting(t *testing.T) {
 	go func() { result <- c.Connect(context.Background()) }()
 	receive(t, dialing, "connection attempt")
 	c.Close()
+	receive(t, ended, "end of the connection attempt")
 	if err := receive(t, result, "result of Connect"); !errors.Is(err, ErrClosed) {
 		t.Errorf("got %v", err)
 	}
@@ -488,7 +704,8 @@ func connectionGoroutines() int {
 
 func waitFor(t *testing.T, done func() bool) {
 	t.Helper()
-	for deadline := time.Now().Add(wait); !done(); time.Sleep(5 * time.Millisecond) {
+	// Some goroutines of the library live for 5 seconds after a command.
+	for deadline := time.Now().Add(3 * wait); !done(); time.Sleep(5 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("condition not met")
 		}
@@ -496,7 +713,7 @@ func waitFor(t *testing.T, done func() bool) {
 }
 
 func TestInvalidArguments(t *testing.T) {
-	for _, u := range []string{"https://websocket.ramzinex.ir", "websocket.ramzinex.ir", "wss://", "ws://a/,ws://b/", "ws://%zz"} {
+	for _, u := range []string{"https://websocket.ramzinex.ir", "websocket.ramzinex.ir", "wss://", "ws://a/,ws://b/", "ws://%zz", "wss://a?", "wss://a/?b=c", "wss://a#", "wss://a/#b"} {
 		if _, err := New(Options{URL: u}); err == nil {
 			t.Errorf("%s: no error", u)
 		}

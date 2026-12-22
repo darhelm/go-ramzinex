@@ -5,7 +5,8 @@
 //
 // Handlers and callbacks run one at a time, in the order of the messages. While
 // one runs, nothing else is read, not even the server's pings, so hand longer
-// work to another goroutine. A handler must not call [Client.Connect].
+// work to another goroutine. A handler must not call [Client.Connect]. A handler
+// that panics ends the program, like any goroutine: recover inside it if it may.
 //
 // https://docs.ramzinex.ir/
 package stream
@@ -77,11 +78,12 @@ type Disconnect struct {
 // Client is a WebSocket connection with its subscriptions. It is safe for
 // concurrent use.
 type Client struct {
-	opts Options
+	opts *Options // A pointer, so that package fmt does not show the URL.
 	conn *centrifuge.Client
 	stop context.CancelFunc // Ends a connection attempt.
 
 	handling sync.Mutex // Held while a handler or callback runs.
+	subs     sync.Mutex // Held while a subscription starts. Handlers may need it: never wait for one with it.
 
 	mu      sync.Mutex
 	state   state
@@ -106,11 +108,11 @@ func New(opts Options) (*Client, error) {
 	}
 	u, err := url.Parse(opts.URL)
 	// The library would take a comma for a list of endpoints.
-	if err != nil || u.Scheme != "wss" && u.Scheme != "ws" || u.Host == "" || strings.Contains(opts.URL, ",") {
-		return nil, errors.New("ramzinex: URL must be a ws or wss URL without a comma")
+	if err != nil || u.Scheme != "wss" && u.Scheme != "ws" || u.Host == "" || strings.ContainsAny(opts.URL, ",?#") {
+		return nil, errors.New("ramzinex: URL must be a ws or wss URL without a query, fragment or comma")
 	}
 	life, stop := context.WithCancel(context.Background())
-	c := &Client{opts: opts, stop: stop, changed: make(chan struct{})}
+	c := &Client{opts: &opts, stop: stop, changed: make(chan struct{})}
 	config := centrifuge.Config{
 		Name:               "go-ramzinex",
 		Version:            ramzinex.Version,
@@ -206,6 +208,15 @@ func (c *Client) Close() {
 		return
 	}
 	c.stop()
+	// The library (v0.12.1) reads its connection without a lock when it sends a
+	// subscribe command or a pong. So no subscribe command may be under way when
+	// Disconnect clears the connection. For a pong, or if the connection drops by
+	// itself, this cannot be done from here.
+	c.subs.Lock() // Later calls of subscribe see the closed state.
+	for _, sub := range c.conn.Subscriptions() {
+		_ = sub.Unsubscribe() // Waits for its subscribe command.
+	}
+	c.subs.Unlock()
 	_ = c.conn.Disconnect()
 	go func() {
 		// Wait for a running callback. The library would hold its lock while
