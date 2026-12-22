@@ -144,14 +144,14 @@ failed. The error then matches `ErrOutcomeUnknown`; after any other error, no or
 The API has no client order ID, so placing the order again can duplicate it. First find out what happened, with a new context:
 
 1. If the error is an `OutcomeError` with an `OrderID`, call `Order`.
-2. Otherwise call `Orders` for the market, without a state, and compare the side, time and amount. `OpenOrders` is not enough: an
-   order that was filled at once is not in it.
+2. Otherwise call `Orders` for the market, without a state, and compare the side, time and amount, on all pages back to the time
+   before the order. `OpenOrders` is not enough: an order that was filled at once is not in it.
 3. Compare the balances with those from before.
 
 Finding nothing right after a timeout proves nothing, as the order may still be on its way. [EXAMPLES.md](EXAMPLES.md) has the code.
 
 For `CancelAllOrders`, a failure reported by the exchange matches it too, because some orders may have been canceled before. Check
-`OpenOrders`. Only HTTP 401, 403 and 429 mean that nothing was canceled.
+`OpenOrders`. Of the replies of the exchange, only HTTP 401, 403 and 429 mean that nothing was canceled.
 
 ## Notes
 

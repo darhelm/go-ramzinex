@@ -91,8 +91,9 @@ func (e *placedEnvelope) check() error {
 //
 //   - If [OutcomeError] has an OrderID, call [Client.Order].
 //   - Otherwise call [Client.Orders] for the market, without a state, and look
-//     for the side, time and amount. [Client.OpenOrders] is not enough: it
-//     leaves out an order that was filled at once.
+//     for the side, time and amount, on all pages back to the time before the
+//     order. [Client.OpenOrders] is not enough: it leaves out an order that was
+//     filled at once.
 //   - Compare the balances with those from before.
 //
 // Finding nothing right after a timeout proves nothing: the order may still be on
@@ -152,8 +153,8 @@ func (c *Client) CancelOrder(ctx context.Context, orderID int64) error {
 //
 // If the error matches [ErrOutcomeUnknown], some orders may have been canceled:
 // check [Client.OpenOrders]. That includes a failure reported by the exchange, as
-// the documentation does not say whether it can come halfway. Only a refusal of
-// the caller, with HTTP 401, 403 or 429, means that nothing was canceled.
+// the documentation does not say whether it can come halfway. Of the replies of
+// the exchange, only HTTP 401, 403 and 429 mean that nothing was canceled.
 //
 // https://docs.ramzinex.ir/#operation/cancelAllOrdersId
 func (c *Client) CancelAllOrders(ctx context.Context) error {

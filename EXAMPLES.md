@@ -95,16 +95,27 @@ if errors.As(orderErr, &outcome) && outcome.OrderID > 0 {
 	return nil
 }
 
-// All states: an order that was filled at once is not open.
-page, err := client.Orders(ctx, ramzinex.OrdersQuery{PairIDs: []int64{order.PairID}, Limit: 50})
-if err != nil {
-	return err
-}
-for _, o := range page.Orders {
-	// Allow for a difference between the clocks. An unknown time is zero.
-	recent := o.CreatedAt.IsZero() || o.CreatedAt.After(started.Add(-time.Minute))
-	if o.Side == order.Side && recent {
-		fmt.Println("compare with the request:", o.ID, o.State, o.Price, o.Amount, o.QuoteAmount, o.CreatedAt)
+// All states: an order that was filled at once is not open. Read back to the time
+// before the order, allowing for a difference between the clocks.
+since := started.Add(-time.Minute)
+for offset, reached := 0, false; !reached; {
+	page, err := client.Orders(ctx, ramzinex.OrdersQuery{PairIDs: []int64{order.PairID}, Offset: offset, Limit: 50})
+	if err != nil {
+		return err
+	}
+	for _, o := range page.Orders {
+		if !o.CreatedAt.IsZero() && o.CreatedAt.Before(since) {
+			reached = true // This one is older.
+		} else if o.Side == order.Side {
+			fmt.Println("compare with the request:", o.ID, o.State, o.Price, o.Amount, o.QuoteAmount, o.CreatedAt)
+		}
+	}
+	offset += len(page.Orders)
+	if int64(offset) >= page.Total {
+		break // These were all orders.
+	}
+	if len(page.Orders) == 0 {
+		return errors.New("the list is incomplete, so a missing order proves nothing")
 	}
 }
 
@@ -116,7 +127,11 @@ fmt.Println("compare with the balances before:", balances)
 ```
 
 The amount can be a little lower than requested, because the exchange may cut it. For a market buy it is what was bought, not what was
-to be spent. If nothing fits, the order may still be on its way: look again later. Placing it again can duplicate it.
+to be spent.
+
+If nothing fits, do not conclude that the order does not exist. It may still be on its way, so look again later. The search also relies
+on the newest orders coming first, as in the samples of the documentation, which does not promise it. Placing the order again can
+duplicate it.
 
 ## Buy at the market price
 
