@@ -216,9 +216,9 @@ func TestUnsubscribe(t *testing.T) {
 	first, second := make(chan ramzinex.OrderBook, 8), make(chan ramzinex.OrderBook, 8)
 	var sub *Subscription
 	sub = must(t)(c.SubscribeOrderBook(11, func(b ramzinex.OrderBook) {
-		first <- b
 		sub.Unsubscribe() // From the handler.
 		sub.Unsubscribe()
+		first <- b // The channel is free only now, not when the server gets the command.
 	}))
 	if _, err := c.SubscribeOrderBook(11, func(ramzinex.OrderBook) {}); err == nil {
 		t.Error("a duplicate subscription succeeded")
@@ -1472,7 +1472,7 @@ func waitFor(t *testing.T, done func() bool) {
 }
 
 func TestInvalidArguments(t *testing.T) {
-	for _, u := range []string{"https://websocket.ramzinex.ir", "websocket.ramzinex.ir", "wss://", "ws://a/,ws://b/", "ws://%zz", "wss://a?", "wss://a/?b=c", "wss://a#", "wss://a/#b", "wss://a/[redacted]"} {
+	for _, u := range []string{"https://websocket.ramzinex.ir", "WSS://websocket.ramzinex.ir", "websocket.ramzinex.ir", "wss://", "ws://a/,ws://b/", "ws://%zz", "wss://a?", "wss://a/?b=c", "wss://a#", "wss://a/#b", "wss://a/[redacted]"} {
 		if _, err := New(Options{URL: u}); err == nil {
 			t.Errorf("%s: no error", u)
 		}
