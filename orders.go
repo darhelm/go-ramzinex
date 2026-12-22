@@ -83,10 +83,18 @@ func (e *placedEnvelope) check() error {
 // PlaceOrder places an order and returns its ID. The request is sent once and
 // never repeated.
 //
-// Only an [APIError] with a Code, such as "-9", means that Ramzinex rejected the
-// order. After any other error, such as a timeout, an HTTP 5xx or a
-// [DecodeError], the order may exist: check [Client.OpenOrders] before trying
-// again.
+// If the error matches [ErrOutcomeUnknown], the order may exist, and may even be
+// filled already. The API has no client order ID, so placing it again can
+// duplicate it. Instead, with a new context:
+//
+//   - If [OutcomeError] has an OrderID, call [Client.Order].
+//   - Otherwise call [Client.Orders] for the market and side, in all states, and
+//     look for the time and amount. [Client.OpenOrders] is not enough: it leaves
+//     out an order that was filled at once.
+//   - Compare the balances with those from before.
+//
+// Finding nothing right after a timeout proves nothing: the order may still be on
+// its way. After any other error, no order was placed.
 //
 // https://docs.ramzinex.ir/#operation/limitOrdersId and
 // https://docs.ramzinex.ir/#operation/marketOrdersId
@@ -104,29 +112,23 @@ func (c *Client) PlaceOrder(ctx context.Context, order OrderRequest) (int64, err
 			Side:   order.Side,
 		},
 		private: true,
+		write:   true,
 	}
 	if order.Type == OrderTypeMarket {
 		r.path = "/v2.0/exchange/users/me/orders/market"
 	}
 
 	var out placedEnvelope
-	err := c.do(ctx, r, &out)
-	var decodeErr *DecodeError
-	if errors.As(err, &decodeErr) && !errors.Is(err, errToken) {
-		outcome := "the order may have been accepted"
-		if decodeErr.Code == "0" {
-			outcome = "the order was accepted, but its ID could not be read"
-		}
-		return 0, fmt.Errorf("%s: %w", outcome, err)
-	}
-	if err != nil {
+	if err := c.do(ctx, r, &out); err != nil {
 		return 0, err
 	}
 	return out.Data.OrderID, nil
 }
 
 // CancelOrder cancels one open order. The request is sent once and never
-// repeated. Canceling an order that is not open fails with Code "-3".
+// repeated. Canceling an order that is not open fails with Code "-3". If the error
+// matches [ErrOutcomeUnknown], look at the state of the order with
+// [Client.Order]; canceling it again is safe.
 //
 // https://docs.ramzinex.ir/#operation/cancelOrderId
 func (c *Client) CancelOrder(ctx context.Context, orderID int64) error {
@@ -137,17 +139,19 @@ func (c *Client) CancelOrder(ctx context.Context, orderID int64) error {
 		method:  http.MethodPost,
 		path:    fmt.Sprintf("/v1.0/exchange/users/me/orders/%d/cancel", orderID),
 		private: true,
+		write:   true,
 	}
 	return c.do(ctx, r, new(ack))
 }
 
 // CancelAllOrders cancels every open order of the account in all markets,
 // including those of margin trading and of trading bots. The request is sent
-// once and never repeated.
+// once and never repeated. If the error matches [ErrOutcomeUnknown], some orders
+// may have been canceled.
 //
 // https://docs.ramzinex.ir/#operation/cancelAllOrdersId
 func (c *Client) CancelAllOrders(ctx context.Context) error {
-	r := request{method: http.MethodPost, path: "/v1.0/exchange/users/me/cancelAllOpenOrders", private: true}
+	r := request{method: http.MethodPost, path: "/v1.0/exchange/users/me/cancelAllOpenOrders", private: true, write: true}
 	return c.do(ctx, r, new(ack))
 }
 

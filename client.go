@@ -175,6 +175,7 @@ type request struct {
 	body       any
 	private    bool
 	retry      bool // Set only for reads.
+	write      bool // Changes something: see OutcomeError.
 	marketData bool // Served by the market data host.
 }
 
@@ -206,6 +207,9 @@ func (c *Client) do(ctx context.Context, r request, out payload) error {
 			}
 		}
 
+		if err := ctx.Err(); err != nil {
+			return r.wrap(err) // Nothing was sent.
+		}
 		header, err := c.send(ctx, r, body, token, out)
 		if err == nil {
 			return nil
@@ -262,17 +266,29 @@ func (c *Client) send(ctx context.Context, r request, body []byte, token string,
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, r.wrap(networkError{err})
+		return nil, r.outcome(networkError{err}, nil)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	data, err := readBody(resp)
-	if err != nil {
-		return resp.Header, r.wrap(err)
-	}
-	return resp.Header, c.decode(r, resp.StatusCode, data, token, out)
+	return resp.Header, r.outcome(c.decode(resp.StatusCode, data, err, token, out), data)
 }
 
+// outcome adds the operation to err, and for a write whether it is known to have
+// failed.
+func (r request) outcome(err error, body []byte) error {
+	if err == nil {
+		return nil
+	}
+	if r.write {
+		if id := orderID(body); id > 0 || !refused(err) {
+			err = &OutcomeError{OrderID: id, Err: err}
+		}
+	}
+	return r.wrap(err)
+}
+
+// readBody returns what could be read, also with an error.
 func readBody(resp *http.Response) ([]byte, error) {
 	var buf bytes.Buffer
 	if n := resp.ContentLength; n > 0 && n <= maxResponseBytes {
@@ -280,7 +296,7 @@ func readBody(resp *http.Response) ([]byte, error) {
 	}
 	n, err := buf.ReadFrom(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
-		return nil, networkError{fmt.Errorf("reading the response: %w", err)}
+		return buf.Bytes(), networkError{fmt.Errorf("the response broke off: %w", err)}
 	}
 	if n > maxResponseBytes {
 		return nil, fmt.Errorf("response is larger than %d bytes", maxResponseBytes)
@@ -289,38 +305,39 @@ func readBody(resp *http.Response) ([]byte, error) {
 }
 
 // decode reads a response into out. An HTTP 200 may still report a failure, in
-// a shape that does not fit out.
-func (c *Client) decode(r request, statusCode int, data []byte, token string, out payload) error {
+// a shape that does not fit out. readErr tells why data is incomplete.
+func (c *Client) decode(statusCode int, data []byte, readErr error, token string, out payload) error {
+	apiErr := func() *APIError { return newAPIError(statusCode, c.redact(data, token)) }
 	if statusCode < 200 || statusCode > 299 {
-		return c.redact(newAPIError(statusCode, data), token)
+		if readErr != nil {
+			return fmt.Errorf("%w, and %w", apiErr(), readErr)
+		}
+		return apiErr()
 	}
-	err := json.Unmarshal(data, out)
+	err := readErr
+	if err == nil {
+		err = json.Unmarshal(data, out)
+	}
 	if err == nil && !out.failed() {
 		if err = out.check(); err == nil {
 			return nil
 		}
 	}
-	apiErr := newAPIError(statusCode, data)
-	if apiErr.Code != "" && apiErr.Code != "0" {
-		return c.redact(apiErr, token)
+	e := apiErr()
+	if readErr == nil && e.Code != "" && e.Code != "0" {
+		return e
 	}
-	return r.wrap(&DecodeError{
-		StatusCode: statusCode,
-		Code:       apiErr.Code,
-		Body:       c.redact(apiErr, token).Body,
-		Err:        err,
-	})
+	return &DecodeError{StatusCode: statusCode, Code: e.Code, Body: e.Body, Err: err}
 }
 
 // redact removes credentials that the server echoes back.
-func (c *Client) redact(e *APIError, token string) *APIError {
+func (c *Client) redact(body []byte, token string) []byte {
 	for _, secret := range []string{c.apiKey, c.apiSecret, token} {
 		if secret != "" {
-			e.Message = strings.ReplaceAll(e.Message, secret, "[redacted]")
-			e.Body = bytes.ReplaceAll(e.Body, []byte(secret), []byte("[redacted]"))
+			body = redactSecret(body, secret)
 		}
 	}
-	return e
+	return body
 }
 
 // temporary reports whether a repeated read may succeed.

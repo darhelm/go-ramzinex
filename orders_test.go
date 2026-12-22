@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -70,6 +71,7 @@ func TestPlaceOrderInvalid(t *testing.T) {
 }
 
 func TestOrderErrors(t *testing.T) {
+	market := OrderRequest{11, SideSell, OrderTypeMarket, "", "1"}
 	for _, tt := range []struct {
 		body, code, message string
 		call                func(context.Context, *Client) error
@@ -77,10 +79,7 @@ func TestOrderErrors(t *testing.T) {
 		{`{"description":{"en":"100000 rial is required ","fa":"خطا"},"status":-9}`, "-9", "100000 rial is required",
 			func(ctx context.Context, c *Client) error { _, err := c.PlaceOrder(ctx, validOrder); return err }},
 		{`{"description":{"fa":"خطا در ثبت سفارش","en":"general error in submit"},"status":-11}`, "-11", "general error in submit",
-			func(ctx context.Context, c *Client) error {
-				_, err := c.PlaceOrder(ctx, OrderRequest{11, SideSell, OrderTypeMarket, "", "1"})
-				return err
-			}},
+			func(ctx context.Context, c *Client) error { _, err := c.PlaceOrder(ctx, market); return err }},
 		{`{"description":{"en":"the order is not open","fa":"باز نیست"},"status":-3,"data":[]}`, "-3", "the order is not open",
 			func(ctx context.Context, c *Client) error { return c.CancelOrder(ctx, 1) }},
 	} {
@@ -90,61 +89,160 @@ func TestOrderErrors(t *testing.T) {
 		if !errors.As(err, &e) || e.StatusCode != 200 || e.Code != tt.code || e.Message != tt.message || string(e.Body) != tt.body {
 			t.Errorf("got %#v", err)
 		}
+		if errors.Is(err, ErrOutcomeUnknown) {
+			t.Errorf("a clear refusal is reported as unknown: %v", err)
+		}
 	}
 }
 
-// An accepted order whose response cannot be read must not look rejected.
-func TestPlaceOrderUnreadableResponse(t *testing.T) {
-	for body, want := range map[string]string{
-		`{"status":0,"data":{}}`:                "the order was accepted, but its ID could not be read",
-		`{"status":0,"data":[]}`:                "the order was accepted, but its ID could not be read",
-		`{"status":0,"data":{"order_id":"x"}}`:  "the order was accepted, but its ID could not be read",
-		`{"status":0,"data":{"order_id":null}}`: "the order was accepted, but its ID could not be read",
-		`{"status":0,"data":{"order_id":811`:    "the order may have been accepted",
-		`<html></html>`:                         "the order may have been accepted",
-		``:                                      "the order may have been accepted",
+// broken sends a response that ends too early.
+func broken(status int, body string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)+50))
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+	}
+}
+
+// Every write must tell apart what was refused and what may have happened, and
+// is sent exactly once in any case.
+func TestWriteOutcome(t *testing.T) {
+	lost := func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }
+	for _, tt := range []struct {
+		name    string
+		respond http.HandlerFunc
+		unknown bool
+		status  int // Of the APIError or DecodeError. 0: there is neither.
+		id      int64
+	}{
+		{"documented refusal", reply(200, `{"status":-9,"description":"no"}`), false, 200, 0},
+		{"refusal without a list", reply(200, `{"status":-1,"data":[]}`), false, 200, 0},
+		{"400", reply(400, `{"error":"bad"}`), false, 400, 0},
+		{"400 with a code", reply(400, `{"status":-9}`), false, 400, 0},
+		{"401", reply(401, ``), false, 401, 0},
+		{"401 broken off", broken(401, ``), false, 401, 0},
+		{"403 HTML", reply(403, `<html>`), false, 403, 0},
+		{"404", reply(404, `{"status":404,"message":"no"}`), false, 404, 0},
+		{"429", reply(429, ``), false, 429, 0},
+
+		{"302", reply(302, ``), true, 302, 0},
+		{"408", reply(408, ``), true, 408, 0},
+		{"500", reply(500, `{"status":500,"message":{"en":"server error","fa":""}}`), true, 500, 0},
+		{"500 with a code", reply(500, `{"status":-9}`), true, 500, 0},
+		{"502", reply(502, `<html>`), true, 502, 0},
+		{"503", reply(503, ``), true, 503, 0},
+		{"504", reply(504, `{"status":504,"message":"Gateway Timeout"}`), true, 504, 0},
+		{"504 inside 200", reply(200, `{"status":504,"message":"Gateway Timeout"}`), true, 200, 0},
+		{"504 inside 400", reply(400, `{"status":504}`), true, 400, 0},
+		{"408 inside 400", reply(400, `{"status":408}`), true, 400, 0},
+		{"400 with a success", reply(400, `{"status":0}`), true, 400, 0},
+		{"connection lost", lost, true, 0, 0},
+		{"broken off", broken(200, `{"sta`), true, 200, 0},
+		{"refusal broken off", broken(400, `{"status":-9,`), true, 400, 0},
+		{"empty", reply(200, ``), true, 200, 0},
+		{"no content", reply(204, ``), true, 204, 0},
+		{"null", reply(200, `null`), true, 200, 0},
+		{"list", reply(200, `[]`), true, 200, 0},
+		{"HTML", reply(200, `<html>`), true, 200, 0},
+		{"status is not a number", reply(200, `{"status":true}`), true, 200, 0},
+		{"too large", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(make([]byte, maxResponseBytes+1)) }, true, 200, 0},
+
+		{"refusal with an ID", reply(200, `{"status":-9,"data":{"order_id":5}}`), true, 200, 5},
+		{"other status with an ID", reply(200, `{"status":200,"data":{"order_id":5}}`), true, 200, 5},
+		{"quoted ID", reply(500, `{"status":0,"data":{"order_id":"5"}}`), true, 500, 5},
+		{"trailing data", reply(200, `{"status":0,"data":{"order_id":5}} x`), true, 200, 5},
+		{"broken off after the ID", broken(200, `{"status":0,"data":{"order_id":5}}`), true, 200, 5},
+		{"cut ID", reply(200, `{"status":0,"data":{"order_id":5`), true, 200, 0},
+		{"negative ID", reply(500, `{"data":{"order_id":-5}}`), true, 500, 0},
+		{"huge ID", reply(500, `{"data":{"order_id":99999999999999999999}}`), true, 500, 0},
 	} {
-		c, srv := newClient(t, reply(200, body), func(o *Options) { o.MaxRetries = 3 })
-		id, err := c.PlaceOrder(t.Context(), validOrder)
-		var apiErr *APIError
-		var decodeErr *DecodeError
-		if id != 0 || errors.As(err, &apiErr) || !errors.As(err, &decodeErr) {
-			t.Errorf("%s: got %d, %T", body, id, err)
-			continue
+		c, srv := newClient(t, tt.respond, func(o *Options) { o.MaxRetries = 3 })
+		if tt.name == "too large" {
+			tt.status = 200
 		}
-		if !strings.HasPrefix(err.Error(), want) || string(decodeErr.Body) != body || decodeErr.StatusCode != 200 {
-			t.Errorf("%s: got %q, body %q", body, err, decodeErr.Body)
-		}
-		if srv.count() != 1 {
-			t.Errorf("%s: %d requests", body, srv.count())
-		}
-	}
-}
-
-// Calls that change something are sent exactly once, whatever happens.
-func TestWritesNeverRetried(t *testing.T) {
-	failures := map[string]http.HandlerFunc{
-		"503": reply(503, ""), "429": reply(429, ""), "500": reply(500, ""), "401": reply(401, ""), "302": reply(302, ""),
-		"connection lost": func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) },
-		"truncated": func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Content-Length", "50")
-			_, _ = io.WriteString(w, `{"sta`)
-		},
-	}
-	for name, fail := range failures {
-		c, srv := newClient(t, fail, func(o *Options) { o.MaxRetries = 3 })
 		for _, e := range endpoints {
 			if e.read {
 				continue
 			}
 			before := srv.count()
-			if err := e.call(t.Context(), c); err == nil {
-				t.Errorf("%s, %s: no error", e.name, name)
+			err := e.call(t.Context(), c)
+			if err == nil {
+				t.Errorf("%s, %s: no error", e.name, tt.name)
+				continue
 			}
 			if n := srv.count() - before; n != 1 {
-				t.Errorf("%s, %s: sent %d times", e.name, name, n)
+				t.Errorf("%s, %s: sent %d times", e.name, tt.name, n)
+			}
+			var outcome *OutcomeError
+			if errors.Is(err, ErrOutcomeUnknown) != tt.unknown || errors.As(err, &outcome) != tt.unknown {
+				t.Errorf("%s, %s: unknown = %v: %v", e.name, tt.name, !tt.unknown, err)
+			}
+			if outcome != nil && outcome.OrderID != tt.id {
+				t.Errorf("%s, %s: order ID %d, want %d", e.name, tt.name, outcome.OrderID, tt.id)
+			}
+			status := 0
+			var apiErr *APIError
+			var decodeErr *DecodeError
+			if errors.As(err, &apiErr) {
+				status = apiErr.StatusCode
+			} else if errors.As(err, &decodeErr) {
+				status = decodeErr.StatusCode
+			}
+			if status != tt.status {
+				t.Errorf("%s, %s: HTTP status %d, want %d", e.name, tt.name, status, tt.status)
 			}
 		}
+	}
+}
+
+// Without an ID or a status, success is not certain. The exchange's success
+// marker stays visible in DecodeError.Code.
+func TestPlaceOrderWithoutID(t *testing.T) {
+	for _, body := range []string{
+		`{"status":0,"data":{}}`, `{"status":0,"data":[]}`, `{"status":0}`, `{"status":0,"data":{"order_id":"x"}}`,
+		`{"status":0,"data":{"order_id":null}}`, `{"status":0,"data":{"order_id":0}}`,
+	} {
+		c, _ := newClient(t, reply(200, body))
+		id, err := c.PlaceOrder(t.Context(), validOrder)
+		var e *DecodeError
+		if id != 0 || !errors.Is(err, ErrOutcomeUnknown) || !errors.As(err, &e) || e.Code != "0" || string(e.Body) != body {
+			t.Errorf("%s: got %d, %v", body, id, err)
+		}
+	}
+}
+
+// Nothing was sent, so nothing is unknown.
+func TestNotSentIsNotUnknown(t *testing.T) {
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	for name, tt := range map[string]struct {
+		ctx     context.Context
+		respond http.Handler
+		login   bool
+	}{
+		"canceled before the login": {canceled, reply(200, `{}`), false},
+		"canceled after the login":  {canceled, reply(200, `{"status":0,"data":{"token":"t"}}`), true},
+		"login lost":                {t.Context(), broken(200, `{`), false},
+		"login failed":              {t.Context(), reply(500, `{"data":{"order_id":5}}`), false},
+	} {
+		for _, e := range endpoints {
+			if e.read {
+				continue
+			}
+			c := clientFor(t, tt.respond)
+			if tt.login {
+				if _, err := c.token(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := e.call(tt.ctx, c); err == nil || errors.Is(err, ErrOutcomeUnknown) {
+				t.Errorf("%s, %s: got %v", e.name, name, err)
+			}
+		}
+	}
+	c, _ := newClient(t, reply(200, `{}`))
+	if _, err := c.PlaceOrder(t.Context(), OrderRequest{}); err == nil || errors.Is(err, ErrOutcomeUnknown) {
+		t.Errorf("invalid order: got %v", err)
 	}
 }
 
@@ -161,7 +259,7 @@ func TestWriteTimeout(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
 		err := e.call(ctx, c)
 		cancel()
-		if !errors.Is(err, context.DeadlineExceeded) || srv.count() != 1 {
+		if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, ErrOutcomeUnknown) || srv.count() != 1 {
 			t.Errorf("%s: got %v after %d requests", e.name, err, srv.count())
 		}
 	}

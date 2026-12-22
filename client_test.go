@@ -3,6 +3,7 @@ package ramzinex
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -294,6 +295,17 @@ func TestTruncatedResponse(t *testing.T) {
 	}, func(o *Options) { o.MaxRetries = 1 })
 	if _, err := c.Markets(t.Context()); !errors.Is(err, io.ErrUnexpectedEOF) || srv.count() != 2 {
 		t.Errorf("got %v after %d requests", err, srv.count())
+	}
+}
+
+// A response that broke off keeps its status, and a 4xx is not repeated.
+func TestTruncatedStatus(t *testing.T) {
+	for status, requests := range map[int]int{200: 2, 400: 1, 404: 1, 503: 2} {
+		c, srv := newClient(t, broken(status, `{"status":-1,`), func(o *Options) { o.MaxRetries = 1 })
+		_, err := c.OrderBook(t.Context(), 11)
+		if !errors.Is(err, io.ErrUnexpectedEOF) || !strings.Contains(err.Error(), fmt.Sprintf("HTTP %d", status)) || srv.count() != requests {
+			t.Errorf("%d: got %v after %d requests, want %d", status, err, srv.count(), requests)
+		}
 	}
 }
 

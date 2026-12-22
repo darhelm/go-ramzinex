@@ -116,6 +116,40 @@ func TestUnexpectedListShape(t *testing.T) {
 	}
 }
 
+func TestRedactSecret(t *testing.T) {
+	const secret = `a:b/"c\d`
+	for body, want := range map[string]string{
+		`x a:b/"c\d y a:b/"c\d`: `x [redacted] y [redacted]`,
+		`a:b\/\"c\\d`:           `[redacted]`,
+		`\u0061\u003A\u0062\u002f\u0022\u0063\u005c\u0064`: `[redacted]`,
+		`%61%3a%62%2F%22%63%5C%64`:                         `[redacted]`,
+		`a%3Ab\u002F\"c\\d.`:                               `[redacted].`,
+		`a:b/"c`:                                           `a:b/"c`,
+		`a:b\`:                                             `a:b\`,
+		``:                                                 ``,
+	} {
+		if got := string(redactSecret([]byte(body), secret)); got != want {
+			t.Errorf("%s: got %s, want %s", body, got, want)
+		}
+	}
+}
+
+// A secret at the place where the body is cut must not leave its first half.
+func TestSecretAtCut(t *testing.T) {
+	for i := range len(testKey) + 1 {
+		body := strings.Repeat("x", maxErrorBody-i) + testKey
+		c, _ := newClient(t, reply(400, body))
+		_, err := c.Balances(t.Context())
+		var e *APIError
+		if !errors.As(err, &e) {
+			t.Fatal(err)
+		}
+		if rest := strings.TrimLeft(string(e.Body), "x"); !strings.HasPrefix("[redacted]", rest) {
+			t.Errorf("%d bytes before the cut: %q", i, rest)
+		}
+	}
+}
+
 func TestErrorHidesSecrets(t *testing.T) {
 	check := func(name string, err error) {
 		t.Helper()
@@ -155,6 +189,8 @@ func TestErrorHidesSecrets(t *testing.T) {
 	for name, h := range map[string]http.HandlerFunc{
 		"API error":  reply(500, `{"error":"bad `+all+`"}`),
 		"unreadable": reply(200, `{"status":0,"debug":"`+all+`"}`),
+		"broken off": broken(200, `{"status":0,"debug":"`+all+`"`),
+		"escaped":    reply(400, `{"error":"`+strings.ReplaceAll(all, ":", `\u003a`)+`"}`),
 	} {
 		c, _ := newClient(t, h)
 		_, err := c.Balances(t.Context())
