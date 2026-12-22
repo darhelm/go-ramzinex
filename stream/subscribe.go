@@ -73,13 +73,13 @@ func subscribe[T any](c *Client, kind string, pairID int64, handler func(T), dec
 	if handler == nil {
 		return nil, errors.New("ramzinex: handler is nil")
 	}
-	if c.isClosed() {
+	if c.is(closed) {
 		return nil, ErrClosed
 	}
 	channel := fmt.Sprintf("%s:%d", kind, pairID)
 	s := &Subscription{client: c}
 	asked := false
-	sub, err := c.conn.NewSubscription(channel, centrifuge.SubscriptionConfig{
+	sub, err := c.conn().NewSubscription(channel, centrifuge.SubscriptionConfig{
 		// Asking to recover from the start makes the server send the latest
 		// message at once. Without it, nothing arrives until the next change,
 		// which can take hours in a quiet market.
@@ -138,5 +138,5 @@ func (s *Subscription) fail(err error) {
 func (s *Subscription) Unsubscribe() {
 	s.ended.Store(true)
 	_ = s.sub.Unsubscribe() // Fails only if the client is closed.
-	_ = s.client.conn.RemoveSubscription(s.sub)
+	_ = s.client.conn().RemoveSubscription(s.sub)
 }

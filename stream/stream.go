@@ -77,19 +77,21 @@ type Disconnect struct {
 // Client is a WebSocket connection with its subscriptions. It is safe for
 // concurrent use.
 type Client struct {
-	opts *Options // A pointer, so that package fmt does not show the URL.
-	conn *centrifuge.Client
+	// These two know the URL. Package fmt prints only the address of a function.
+	opts func() *Options
+	conn func() *centrifuge.Client
+
 	stop context.CancelFunc // Ends a connection attempt.
 
 	// handling is held while a handler or callback runs. The library calls from
 	// one goroutine, but dial from another.
 	handling sync.Mutex
 
-	mu         sync.Mutex
-	state      state
-	changed    chan struct{} // Closed and replaced when state changes.
-	lastErr    error         // The latest error since state changed.
-	unanswered bool          // The latest attempt has a connection, but no answer or error yet.
+	mu      sync.Mutex
+	state   state
+	changed chan struct{} // Closed and replaced when state changes.
+	lastErr error         // The latest error since state changed.
+	pending net.Conn      // The connection of an attempt without an answer or error yet.
 }
 
 type state int
@@ -109,11 +111,11 @@ func New(opts Options) (*Client, error) {
 	}
 	u, err := url.Parse(opts.URL)
 	// The library would take a comma for a list of endpoints.
-	if err != nil || u.Scheme != "wss" && u.Scheme != "ws" || u.Host == "" || strings.ContainsAny(opts.URL, ",?#") {
+	if err != nil || u.Scheme != "wss" && u.Scheme != "ws" || u.Host == "" || strings.ContainsAny(opts.URL, ",?#") || strings.Contains(opts.URL, redactedText) {
 		return nil, errors.New("ramzinex: URL must be a ws or wss URL without a query, fragment or comma")
 	}
 	life, stop := context.WithCancel(context.Background())
-	c := &Client{opts: &opts, stop: stop, changed: make(chan struct{})}
+	c := &Client{opts: func() *Options { return &opts }, stop: stop, changed: make(chan struct{})}
 	config := centrifuge.Config{
 		Name:             "go-ramzinex",
 		Version:          ramzinex.Version,
@@ -123,25 +125,26 @@ func New(opts Options) (*Client, error) {
 	if opts.Dial != nil {
 		config.Proxy = func(*http.Request) (*url.URL, error) { return nil, nil }
 	}
-	c.conn = centrifuge.NewJsonClient(opts.URL, config)
-	c.conn.OnConnected(func(centrifuge.ConnectedEvent) {
+	conn := centrifuge.NewJsonClient(opts.URL, config)
+	c.conn = func() *centrifuge.Client { return conn }
+	conn.OnConnected(func(centrifuge.ConnectedEvent) {
 		c.setState(connected, nil)
-		if c.opts.OnConnect != nil {
-			c.call(c.opts.OnConnect)
+		if opts.OnConnect != nil {
+			c.call(opts.OnConnect)
 		}
 	})
-	c.conn.OnConnecting(func(e centrifuge.ConnectingEvent) {
-		if e.Code == 0 {
+	conn.OnConnecting(func(e centrifuge.ConnectingEvent) {
+		if !c.is(connected) {
 			return // Connect was called.
 		}
 		c.setState(connecting, nil)
 		c.disconnected(Disconnect{Code: int(e.Code), Reason: e.Reason, Reconnecting: true})
 	})
-	c.conn.OnDisconnected(func(e centrifuge.DisconnectedEvent) {
+	conn.OnDisconnected(func(e centrifuge.DisconnectedEvent) {
 		c.setState(idle, fmt.Errorf("the connection has ended for good: %w", &centrifuge.Error{Code: e.Code, Message: e.Reason}))
 		c.disconnected(Disconnect{Code: int(e.Code), Reason: e.Reason})
 	})
-	c.conn.OnError(func(e centrifuge.ErrorEvent) { c.connectionError(e.Error) })
+	conn.OnError(func(e centrifuge.ErrorEvent) { c.connectionError(e.Error) })
 	return c, nil
 }
 
@@ -151,7 +154,7 @@ func New(opts Options) (*Client, error) {
 // The library reports no error if a connection ends before the server has
 // answered the connect command. The next attempt shows that this has happened.
 func (c *Client) dial(life context.Context) func(context.Context, string, string) (net.Conn, error) {
-	dial := c.opts.Dial
+	dial := c.opts().Dial
 	if dial == nil {
 		dial = (&net.Dialer{}).DialContext
 	}
@@ -161,18 +164,23 @@ func (c *Client) dial(life context.Context) func(context.Context, string, string
 		defer context.AfterFunc(life, cancel)()
 
 		c.mu.Lock()
-		unanswered := c.unanswered
+		unanswered := c.pending != nil
 		c.mu.Unlock()
 		if unanswered {
 			c.connectionError(errNotAccepted)
 		}
 		conn, err := dial(ctx, network, addr)
-		if err == nil {
-			c.mu.Lock()
-			c.unanswered = true
-			c.mu.Unlock()
+		if err != nil {
+			return nil, err
 		}
-		return conn, err
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.state == closed {
+			_ = conn.Close()
+			return nil, ErrClosed
+		}
+		c.pending = conn
+		return conn, nil
 	}
 }
 
@@ -184,7 +192,7 @@ func (c *Client) Connect(ctx context.Context) error {
 	if c.state == idle {
 		c.state, c.lastErr = connecting, nil
 		// The first attempt blocks. Its failure is reported through OnError.
-		go func() { _ = c.conn.Connect() }()
+		go func() { _ = c.conn().Connect() }()
 	}
 	c.mu.Unlock()
 	for {
@@ -221,8 +229,8 @@ func (c *Client) Close() {
 		return
 	}
 	c.stop()
-	_ = c.conn.Disconnect()
-	go c.conn.Close() // It waits for a running handler.
+	_ = c.conn().Disconnect()
+	go c.conn().Close() // It waits for a running handler.
 }
 
 // setState reports whether the state was set. A closed client stays closed.
@@ -232,43 +240,46 @@ func (c *Client) setState(s state, err error) bool {
 	if c.state == closed {
 		return false
 	}
-	c.state, c.lastErr, c.unanswered = s, err, false
+	if s == closed && c.pending != nil {
+		_ = c.pending.Close() // The library would wait for the handshake.
+	}
+	c.state, c.lastErr, c.pending = s, err, nil
 	close(c.changed)
 	c.changed = make(chan struct{})
 	return true
 }
 
-func (c *Client) isClosed() bool {
+func (c *Client) is(s state) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.state == closed
+	return c.state == s
 }
 
 // call runs a handler or callback unless the client is closed.
 func (c *Client) call(f func()) {
 	c.handling.Lock()
 	defer c.handling.Unlock()
-	if !c.isClosed() {
+	if !c.is(closed) {
 		f()
 	}
 }
 
 func (c *Client) disconnected(d Disconnect) {
-	if c.opts.OnDisconnect != nil {
-		c.call(func() { c.opts.OnDisconnect(d) })
+	if f := c.opts().OnDisconnect; f != nil {
+		c.call(func() { f(d) })
 	}
 }
 
 // connectionError records and reports why an attempt or the connection failed.
 func (c *Client) connectionError(err error) {
 	c.mu.Lock()
-	c.lastErr, c.unanswered = err, false
+	c.lastErr, c.pending = err, nil
 	c.mu.Unlock()
 	c.fail(err)
 }
 
 func (c *Client) fail(err error) {
-	if c.opts.OnError != nil {
-		c.call(func() { c.opts.OnError(fmt.Errorf("ramzinex: %w", err)) })
+	if f := c.opts().OnError; f != nil {
+		c.call(func() { f(fmt.Errorf("ramzinex: %w", err)) })
 	}
 }

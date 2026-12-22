@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,6 +31,11 @@ type server struct {
 	// returns true.
 	hangUp func(*serverConn) bool
 
+	// lost makes a server with recovery that no longer has the messages after any
+	// position. It refuses to go on from one (error 112) if the client asks for
+	// that, and else goes on without the messages, now at the given offset.
+	lost atomic.Int64
+
 	// subscribe answers a subscribe command. Default: an empty success.
 	subscribe func(channel string) string
 
@@ -46,6 +52,7 @@ type command struct {
 		Recover bool
 		Epoch   string
 		Offset  int
+		Flag    int
 	}
 }
 
@@ -97,6 +104,12 @@ func (s *server) serve(w http.ResponseWriter, r *http.Request) {
 				reply := `"subscribe":{"recoverable":true,"epoch":"1790133057","offset":7,"positioned":true}`
 				if s.subscribe != nil {
 					reply = s.subscribe(c.Subscribe.Channel)
+				}
+				if offset := s.lost.Load(); offset > 0 {
+					reply = fmt.Sprintf(`"subscribe":{"recoverable":true,"epoch":"1790133057","offset":%d,"positioned":true,"was_recovering":%v}`, offset, c.Subscribe.Recover)
+					if c.Subscribe.Recover && c.Subscribe.Flag&2 != 0 {
+						reply = `"error":{"code":112,"message":"unrecoverable position"}`
+					}
 				}
 				conn.send(fmt.Sprintf(`{"id":%d,%s}`, c.ID, reply))
 			case c.Unsubscribe != nil:

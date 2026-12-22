@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -316,6 +317,38 @@ func TestUnrecoverablePosition(t *testing.T) {
 	none(t, e.errors, "third error")
 }
 
+// A server may end the connection without a code.
+func TestDisconnectWithoutCode(t *testing.T) {
+	for name, end := range map[string]func(*serverConn){
+		"push":  func(c *serverConn) { c.send(`{"push":{"disconnect":{"reason":"bye"}}}`) },
+		"close": func(c *serverConn) { c.close(3001, `{"reason":"bye","reconnect":true}`) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newServer(t)
+			var down atomic.Bool
+			s.hangUp = func(c *serverConn) bool { return down.Load() }
+			c, e := newClient(t, s.url())
+			conn := connect(t, c, s)
+			receive(t, e.connects, "OnConnect")
+			none(t, e.disconnects, "OnDisconnect")
+			down.Store(true)
+			end(conn)
+			if d := receive(t, e.disconnects, "OnDisconnect"); d != (Disconnect{Reason: "bye", Reconnecting: true}) {
+				t.Errorf("got %+v", d)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+			defer cancel()
+			if err := c.Connect(ctx); !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("Connect returned %v while disconnected", err)
+			}
+			down.Store(false)
+			connect(t, c, s)
+			receive(t, e.connects, "second OnConnect")
+			none(t, e.disconnects, "second OnDisconnect")
+		})
+	}
+}
+
 // The exchange has not sent an expiry so far. If it does, the missing token must
 // not block a handler that calls Unsubscribe.
 func TestExpiringSubscriptionDoesNotBlock(t *testing.T) {
@@ -470,6 +503,8 @@ var hangUps = map[string]func(*serverConn){
 	"dropped":    func(c *serverConn) { _ = c.ws.NetConn().Close() },
 	"close 3005": func(c *serverConn) { c.close(3005, "again") },
 	"close 1011": func(c *serverConn) { c.close(1011, "internal error") },
+	"push 3001":  func(c *serverConn) { c.send(`{"push":{"disconnect":{"code":3001,"reason":"shutdown"}}}`) },
+	"push":       func(c *serverConn) { c.send(`{"push":{"disconnect":{}}}`) },
 }
 
 // A server may accept the WebSocket and end it before it answers. Every such
@@ -673,6 +708,77 @@ func TestSilentServer(t *testing.T) {
 			t.Errorf("%s: took %v", name, took)
 		}
 	}
+}
+
+// Close ends a connection on which the server never answers the handshake.
+func TestCloseDuringHandshake(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+	c, _ := newClient(t, "ws://"+listener.Addr().String())
+	go func() { _ = c.Connect(context.Background()) }()
+	conn, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err := conn.Read(make([]byte, 16)); err != nil { // The handshake has begun.
+		t.Fatal(err)
+	}
+	c.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := io.Copy(io.Discard, conn); errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Error("the connection is still open")
+	}
+}
+
+// A dial that ends after Close does not leave a connection behind.
+func TestCloseDuringDial(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0") // Never answers.
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+	var closed atomic.Bool
+	dialing, release := make(chan struct{}), make(chan struct{})
+	c, err := New(Options{URL: "ws://" + listener.Addr().String(), Dial: func(_ context.Context, network, addr string) (net.Conn, error) {
+		close(dialing)
+		<-release
+		conn, err := dialLoopback(context.Background(), network, addr) // It ignores its context.
+		return closeRecorder{conn, &closed}, err
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = c.Connect(context.Background()) }()
+	receive(t, dialing, "dial")
+	c.Close()
+	close(release)
+	start := time.Now()
+	waitFor(t, closed.Load)
+	if took := time.Since(start); took > 2*time.Second {
+		t.Errorf("took %v", took)
+	}
+}
+
+// A connection on which the announced pings do not come is replaced.
+func TestMissingPings(t *testing.T) {
+	t.Parallel()
+	s := newServer(t)
+	s.connect = `"connect":{"client":"29155c4a","ping":1,"pong":true}`
+	c, e := newClient(t, s.url())
+	connect(t, c, s)
+	select {
+	case d := <-e.disconnects:
+		if !d.Reconnecting {
+			t.Errorf("got %+v", d)
+		}
+	case <-time.After(15 * time.Second): // One second, and ten that the library allows.
+		t.Fatal("the connection was kept")
+	}
+	receive(t, s.conns, "second connection")
 }
 
 // A ping that is a little late does not end the connection.
@@ -880,7 +986,7 @@ func TestSubscribeAfterClose(t *testing.T) {
 	}
 	// As if Close was called while SubscribeTrades runs.
 	c, _ := newClient(t, "ws://127.0.0.1:1")
-	c.conn.Close()
+	c.conn().Close()
 	if _, err := c.SubscribeTrades(11, func([]ramzinex.Trade) {}); !errors.Is(err, ErrClosed) {
 		t.Errorf("got %v", err)
 	}
@@ -1086,11 +1192,11 @@ func TestFormattingHidesPassword(t *testing.T) {
 	query := Options{URL: "wss://127.0.0.1?token=hunter2"}
 	for name, value := range map[string]any{
 		"options": opts, "pointer": &opts, "invalid": invalid, "query": query, "client": c, "fields": (*bare)(c),
-		"with functions": full, "in a struct": holder{full, &full, c},
+		"no scheme": Options{URL: "user:hunter2@127.0.0.1"}, "token": Options{URL: "wss://hunter2@127.0.0.1/hunter2#hunter2"},
+		"subscription": must(t)(c.SubscribeTrades(11, func([]ramzinex.Trade) {})), "with functions": full, "in a struct": holder{full, &full, c},
 	} {
-		text := fmt.Sprintf("%v %+v %#v", value, value, value)
+		text := fmt.Sprintf("%v %+v %#v %s %q %x %d %t", value, value, value, value, value, value, value, value)
 		if name != "fields" { // Without the methods, as for a copy in a private field.
-			text += fmt.Sprintf("%s %q %d", value, value, value)
 			var log bytes.Buffer
 			slog.New(slog.NewTextHandler(&log, nil)).Info("x", "value", value)
 			slog.New(slog.NewJSONHandler(&log, nil)).Info("x", "value", value)
@@ -1100,7 +1206,7 @@ func TestFormattingHidesPassword(t *testing.T) {
 			}
 			text += log.String() + string(data)
 		}
-		if strings.Contains(text, "hunter2") {
+		if strings.Contains(text, "hunter2") || strings.Contains(text, fmt.Sprintf("%x", "hunter2")) {
 			t.Errorf("%s shows the password: %s", name, text)
 		}
 	}
@@ -1108,7 +1214,7 @@ func TestFormattingHidesPassword(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"URL":"wss://a:b@c.test"}`), &read); err != nil || read.URL != "wss://a:b@c.test" {
 		t.Errorf("read %q, %v", read.URL, err)
 	}
-	if got := fmt.Sprint(c); got != "stream.Client(wss://user:xxxxx@127.0.0.1/ws)" {
+	if got := fmt.Sprint(c); got != "stream.Client(wss://127.0.0.1/[redacted])" {
 		t.Errorf("got %s", got)
 	}
 	if got := fmt.Sprint((*Client)(nil), Options{}); !strings.HasPrefix(got, "stream.Client(nil) {URL: ") {
@@ -1211,7 +1317,7 @@ func waitFor(t *testing.T, done func() bool) {
 }
 
 func TestInvalidArguments(t *testing.T) {
-	for _, u := range []string{"https://websocket.ramzinex.ir", "websocket.ramzinex.ir", "wss://", "ws://a/,ws://b/", "ws://%zz", "wss://a?", "wss://a/?b=c", "wss://a#", "wss://a/#b"} {
+	for _, u := range []string{"https://websocket.ramzinex.ir", "websocket.ramzinex.ir", "wss://", "ws://a/,ws://b/", "ws://%zz", "wss://a?", "wss://a/?b=c", "wss://a#", "wss://a/#b", "wss://a/[redacted]"} {
 		if _, err := New(Options{URL: u}); err == nil {
 			t.Errorf("%s: no error", u)
 		}
