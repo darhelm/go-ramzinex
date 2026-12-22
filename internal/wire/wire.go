@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/big"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -114,26 +115,51 @@ func (t *LooseText) UnmarshalJSON(b []byte) error {
 	return err
 }
 
-// DisplayAmount is a number formatted for display, such as "1,452.36 usdt". null
-// becomes "".
+// DisplayAmount is a number formatted for display, such as "1,452.36 usdt". It is
+// rounded. Anything but a number and a unit becomes "": guessing at another
+// format could change the value.
 type DisplayAmount string
 
+var displayAmount = regexp.MustCompile(`^(-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?) [^\s.,]*\pL[^\s.,]*(?: \([^()]*\))?$`)
+
 func (a *DisplayAmount) UnmarshalJSON(b []byte) error {
-	if string(b) == "null" {
-		*a = ""
+	*a = ""
+	var s string
+	if json.Unmarshal(b, &s) != nil {
 		return nil
 	}
-	var s string
-	if err := json.Unmarshal(b, &s); err != nil {
-		return err
+	if m := displayAmount.FindStringSubmatch(s); m != nil {
+		number := strings.ReplaceAll(m[1], ",", "")
+		if IsPlainDecimal(strings.TrimPrefix(number, "-")) {
+			*a = DisplayAmount(number)
+		}
 	}
-	number, _, _ := strings.Cut(s, " ")
-	number, err := DecimalText([]byte(strings.ReplaceAll(number, ",", "")))
-	if err == nil && number == "" {
-		err = fmt.Errorf("cannot read %.40q as an amount", s)
+	return nil
+}
+
+// Info is a value that is only informative. It stays zero if it cannot be read,
+// so that it does not make a whole response unreadable.
+type Info[T any] struct{ Value T }
+
+func (v *Info[T]) UnmarshalJSON(b []byte) error {
+	var value T
+	if json.Unmarshal(b, &value) != nil {
+		value = *new(T)
 	}
-	*a = DisplayAmount(number)
-	return err
+	v.Value = value
+	return nil
+}
+
+// Map is a JSON object. An empty one may also be sent as [].
+type Map[K comparable, V any] map[K]V
+
+func (m *Map[K, V]) UnmarshalJSON(b []byte) error {
+	*m = nil
+	if string(b) == "[]" {
+		*m = Map[K, V]{}
+		return nil
+	}
+	return json.Unmarshal(b, (*map[K]V)(m))
 }
 
 // Flag is a boolean sent as 0 or 1.

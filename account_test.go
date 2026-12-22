@@ -77,6 +77,12 @@ func TestFees(t *testing.T) {
 		Markets: map[int64]Fee{339: {"1", "1"}, 262: {"1", "1"}, 91: {"1", "1"}, 614: {"0", "0"}, 309: {"0.25", "0.25"}},
 	})
 
+	c, _ = newClient(t, reply(200, `{"status":0,"data":{"quotes":{"rial":{"makerPercent":1,"takerPercent":2}},"special_markets":[]}}`))
+	if got, err = c.Fees(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	check(t, *got, Fees{Quotes: map[string]Fee{"rial": {"1", "2"}}, Markets: map[int64]Fee{}})
+
 	c, _ = newClient(t, reply(200, strings.Replace(body, `"makerPercent":0.2,`, "", 1)))
 	if got, err := c.Fees(t.Context()); err == nil {
 		t.Errorf("got %+v, want an error", got)

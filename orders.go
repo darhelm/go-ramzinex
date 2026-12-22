@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -23,7 +24,8 @@ type OrderRequest struct {
 	Price string
 
 	// Amount is in the base currency, except for a market buy: there it is what
-	// to spend, in the quote currency.
+	// to spend, in the quote currency. The documentation says so for markets
+	// quoted in rial only, so try a market quoted in tether with little first.
 	Amount string
 }
 
@@ -155,7 +157,9 @@ func (c *Client) CancelAllOrders(ctx context.Context) error {
 	return c.do(ctx, r, new(ack))
 }
 
-// Order is an order of the account. A field that the API sends as null is empty.
+// Order is an order of the account. ID, PairID, Side, State, Amount and Filled are
+// always set. Any other field is empty if the API sends null or something
+// unexpected.
 type Order struct {
 	ID          int64
 	PairID      int64
@@ -164,14 +168,14 @@ type Order struct {
 	Type        string // [OrderTypeLimit], [OrderTypeMarket] or another name used by the exchange.
 	State       int    // One of the OrderState constants.
 	Price       string // Price of the order.
-	Amount      string // In the base currency.
+	Amount      string // In the base currency. The exchange may cut it to the currency's precision.
 	QuoteAmount string // In the quote currency. "0" for some market orders.
 
 	AveragePrice  string // About Price while nothing is filled.
 	Filled        string // In the base currency.
 	FilledPercent string
-	TotalPayment  string // Paid so far: quote currency for a buy, base currency for a sell.
-	NetReceived   string // Received so far, the other way round.
+	TotalPayment  string // Paid so far, rounded: quote currency for a buy, base currency for a sell.
+	NetReceived   string // Received so far, rounded, the other way round.
 	Fee           string
 	FeeCurrencyID int64
 
@@ -185,33 +189,35 @@ type Order struct {
 }
 
 type orderWire struct {
-	ID     int64  `json:"id"`
-	PairID int64  `json:"pair_id"`
-	Pair   string `json:"pair"`
-	Side   string `json:"type_en"`
-	Type   Text   `json:"type_v2_all_lang"`
-	State  int    `json:"status_id"`
+	ID     int64             `json:"id"`
+	PairID int64             `json:"pair_id"`
+	Pair   wire.Info[string] `json:"pair"`
+	Side   string            `json:"type_en"`
+	Type   wire.Info[Text]   `json:"type_v2_all_lang"`
+	State  int               `json:"status_id"`
 
-	// These three also exist as numbers named "..._nr", but those are wrong: the
-	// documentation shows "70.46 usdt" with amount_nr 70.45, and "2.00 usdt" with
-	// total_payment_nr 200.
-	Amount       wire.DisplayAmount `json:"amount"`
+	// Amount also exists as text, but rounded: an order for 70.459818 has the
+	// amount_nr 70.45 and the amount "70.46 usdt".
+	Amount wire.Decimal `json:"amount_nr"`
+	Filled wire.Decimal `json:"filled_nr"`
+
+	// These exist as numbers too, but the documentation shows a total_payment_nr
+	// of 200 for "2.00 usdt".
 	TotalPayment wire.DisplayAmount `json:"total_payment"`
 	NetReceived  wire.DisplayAmount `json:"net_received"`
 
-	Price         wire.Decimal `json:"order_price_nr"`
-	QuoteAmount   wire.Decimal `json:"amount_quote_nr"`
-	AveragePrice  wire.Decimal `json:"average_price_nr"`
-	Filled        wire.Decimal `json:"filled_nr"`
-	FilledPercent wire.Decimal `json:"percent_num"`
-	Fee           wire.Decimal `json:"commission_nr"`
-	FeeCurrencyID int64        `json:"commission_currency_id"`
+	Price         wire.Info[wire.Decimal] `json:"order_price_nr"`
+	QuoteAmount   wire.Info[wire.Decimal] `json:"amount_quote_nr"`
+	AveragePrice  wire.Info[wire.Decimal] `json:"average_price_nr"`
+	FilledPercent wire.Info[wire.Decimal] `json:"percent_num"`
+	Fee           wire.Info[wire.Decimal] `json:"commission_nr"`
+	FeeCurrencyID wire.Info[int64]        `json:"commission_currency_id"`
 
-	StopPrice      wire.LooseText `json:"stop_price"`
-	LimitPrice     wire.LooseText `json:"limit_price"`
-	StopLimitPrice wire.LooseText `json:"stop_limit_price"`
-	ReferenceID    wire.LooseText `json:"reference_id"`
-	CreatedAt      wire.UnixTime  `json:"created_at_ms"`
+	StopPrice      wire.Info[wire.LooseText] `json:"stop_price"`
+	LimitPrice     wire.Info[wire.LooseText] `json:"limit_price"`
+	StopLimitPrice wire.Info[wire.LooseText] `json:"stop_limit_price"`
+	ReferenceID    wire.Info[wire.LooseText] `json:"reference_id"`
+	CreatedAt      wire.Info[wire.UnixTime]  `json:"created_at_ms"`
 }
 
 // check requires the fields without which an order cannot be acted on.
@@ -222,7 +228,7 @@ func (w orderWire) check() error {
 	if w.Side != SideBuy && w.Side != SideSell {
 		return fmt.Errorf("order %d has the unknown side %q", w.ID, w.Side)
 	}
-	if err := wire.Present("amount", string(w.Amount), "filled_nr", string(w.Filled)); err != nil {
+	if err := wire.Present("amount_nr", string(w.Amount), "filled_nr", string(w.Filled)); err != nil {
 		return fmt.Errorf("order %d: %w", w.ID, err)
 	}
 	return nil
@@ -232,25 +238,25 @@ func (w orderWire) order() Order {
 	return Order{
 		ID:             w.ID,
 		PairID:         w.PairID,
-		Pair:           w.Pair,
+		Pair:           w.Pair.Value,
 		Side:           w.Side,
-		Type:           strings.TrimSpace(w.Type.En),
+		Type:           strings.TrimSpace(w.Type.Value.En),
 		State:          w.State,
-		Price:          string(w.Price),
+		Price:          string(w.Price.Value),
 		Amount:         string(w.Amount),
-		QuoteAmount:    string(w.QuoteAmount),
-		AveragePrice:   string(w.AveragePrice),
+		QuoteAmount:    string(w.QuoteAmount.Value),
+		AveragePrice:   string(w.AveragePrice.Value),
 		Filled:         string(w.Filled),
-		FilledPercent:  string(w.FilledPercent),
+		FilledPercent:  string(w.FilledPercent.Value),
 		TotalPayment:   string(w.TotalPayment),
 		NetReceived:    string(w.NetReceived),
-		Fee:            string(w.Fee),
-		FeeCurrencyID:  w.FeeCurrencyID,
-		StopPrice:      string(w.StopPrice),
-		LimitPrice:     string(w.LimitPrice),
-		StopLimitPrice: string(w.StopLimitPrice),
-		ReferenceID:    string(w.ReferenceID),
-		CreatedAt:      w.CreatedAt.Time,
+		Fee:            string(w.Fee.Value),
+		FeeCurrencyID:  w.FeeCurrencyID.Value,
+		StopPrice:      string(w.StopPrice.Value),
+		LimitPrice:     string(w.LimitPrice.Value),
+		StopLimitPrice: string(w.StopLimitPrice.Value),
+		ReferenceID:    string(w.ReferenceID.Value),
+		CreatedAt:      w.CreatedAt.Value.Time,
 	}
 }
 
@@ -321,7 +327,14 @@ type ordersBody struct {
 	Limit   int     `json:"limit,omitempty"`
 }
 
-// Orders returns one page of the account's orders.
+func (q OrdersQuery) matches(w orderWire) bool {
+	return (len(q.PairIDs) == 0 || slices.Contains(q.PairIDs, w.PairID)) &&
+		(q.Side == "" || q.Side == w.Side) && (q.State == 0 || q.State == w.State)
+}
+
+// Orders returns one page of the account's orders. An order that does not fit the
+// query is an error: the documentation is not consistent about the name of the
+// side filter, which could be ignored.
 //
 // https://docs.ramzinex.ir/#operation/ordersId
 func (c *Client) Orders(ctx context.Context, q OrdersQuery) (*OrdersPage, error) {
@@ -353,6 +366,10 @@ func (c *Client) Orders(ctx context.Context, q OrdersQuery) (*OrdersPage, error)
 	}
 	page := &OrdersPage{Orders: make([]Order, len(*out.Data)), Total: *out.Count}
 	for i, w := range *out.Data {
+		if !q.matches(w) {
+			return nil, r.wrap(fmt.Errorf("the exchange ignored the filter: order %d is a %s of pair %d in state %d",
+				w.ID, w.Side, w.PairID, w.State))
+		}
 		page.Orders[i] = w.order()
 	}
 	return page, nil
@@ -360,38 +377,64 @@ func (c *Client) Orders(ctx context.Context, q OrdersQuery) (*OrdersPage, error)
 
 const (
 	openOrdersPageSize = 100
-	maxOpenOrdersPages = 100
+	openOrdersAttempts = 4
 )
 
+var errListChanged = errors.New("the list of open orders changed while it was read")
+
 // OpenOrders returns all orders in [OrderStateOpen], in the given markets or, if
-// there are none, in all markets. It reads as many pages as needed. Orders in
-// [OrderStatePartiallyFilled] are a separate state: use [Client.Orders].
+// there are none, in all markets. Orders in [OrderStatePartiallyFilled] are a
+// separate state: use [Client.Orders].
+//
+// It reads as many pages as needed, and starts over if an order opens or closes
+// in between. If that keeps happening, it returns an error, not a list with gaps.
 //
 // https://docs.ramzinex.ir/#operation/ordersId
 func (c *Client) OpenOrders(ctx context.Context, pairIDs ...int64) ([]Order, error) {
+	var err error
+	for range openOrdersAttempts {
+		var orders []Order
+		if orders, err = c.openOrders(ctx, pairIDs); !errors.Is(err, errListChanged) {
+			return orders, err
+		}
+	}
+	return nil, fmt.Errorf("ramzinex: %w, %d times", err, openOrdersAttempts)
+}
+
+// openOrders reads the pages once. Each page starts with the last order of the
+// page before: if it is not there, the list has shifted and orders may be missing.
+func (c *Client) openOrders(ctx context.Context, pairIDs []int64) ([]Order, error) {
 	orders := []Order{}
-	seen := map[int64]bool{} // Pages shift when an order opens or closes meanwhile.
-	offset := 0
-	for range maxOpenOrdersPages {
-		page, err := c.Orders(ctx, OrdersQuery{
-			PairIDs: pairIDs,
-			State:   OrderStateOpen,
-			Offset:  offset,
-			Limit:   openOrdersPageSize,
-		})
+	seen := map[int64]bool{}
+	q := OrdersQuery{PairIDs: pairIDs, State: OrderStateOpen, Limit: openOrdersPageSize}
+	var total int64
+	for {
+		page, err := c.Orders(ctx, q)
 		if err != nil {
 			return nil, err
 		}
-		for _, order := range page.Orders {
-			if !seen[order.ID] {
-				seen[order.ID] = true
-				orders = append(orders, order)
+		next := page.Orders
+		if len(orders) == 0 {
+			total = page.Total
+		} else {
+			if page.Total != total || len(next) == 0 || next[0].ID != orders[len(orders)-1].ID {
+				return nil, errListChanged
 			}
+			next = next[1:]
 		}
-		offset += len(page.Orders)
-		if len(page.Orders) == 0 || int64(offset) >= page.Total {
+		if int64(len(orders)+len(next)) > total || len(next) == 0 && int64(len(orders)) < total {
+			return nil, errListChanged
+		}
+		for _, order := range next {
+			if seen[order.ID] {
+				return nil, errListChanged
+			}
+			seen[order.ID] = true
+			orders = append(orders, order)
+		}
+		if int64(len(orders)) == total {
 			return orders, nil
 		}
+		q.Offset = len(orders) - 1
 	}
-	return nil, fmt.Errorf("ramzinex: more than %d pages of open orders", maxOpenOrdersPages)
 }

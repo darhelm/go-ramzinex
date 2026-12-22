@@ -90,18 +90,55 @@ func TestDisplayAmount(t *testing.T) {
 		`"2 usdt"`:                     "2",
 		`"0.00 xaut (gold mili gram)"`: "0.00",
 		`"1,319,977 irr"`:              "1319977",
-		`null`:                         "",
+		`"-5 1inch"`:                   "-5",
+		`"1234567.5 币安人生"`:             "1234567.5",
+
+		// Everything else is left empty rather than misread.
+		`"1.2 million rial"`: "", `"1 452.36 usdt"`: "", `"1 452,36 usdt"`: "", `"1\u00a0452.36 usdt"`: "",
+		`"1.452,36 usdt"`: "", `"0,05 btc"`: "", `"1.234,5678 usdt"`: "", `"1,2,,3 x"`: "", `"1452,360 irr"`: "",
+		`"۱,۴۵۲ usdt"`: "", `"usdt 5"`: "", `"5"`: "", `"5usdt"`: "", `"5  usdt"`: "", `"5 usdt "`: "", `"5 "`: "",
+		`"01 usdt"`: "", `"1e3 usdt"`: "", `".5 usdt"`: "", `"5. usdt"`: "", `"5 6"`: "",
+		`""`: "", `"usdt"`: "", `null`: "", `5`: "", `{}`: "", `["1 usdt"]`: "",
 	} {
-		var got DisplayAmount
+		got := DisplayAmount("old")
 		if err := json.Unmarshal([]byte(in), &got); err != nil || string(got) != want {
 			t.Errorf("%s: got %q, %v, want %q", in, got, err, want)
 		}
 	}
-	for _, in := range []string{`""`, `"usdt"`, `"null"`, `5`, `{}`} {
-		var got DisplayAmount
-		if err := json.Unmarshal([]byte(in), &got); err == nil {
-			t.Errorf("%s: got %q, want an error", in, got)
+}
+
+func TestInfo(t *testing.T) {
+	var v struct {
+		A, B Info[string]
+		C    Info[UnixTime]
+		D    Info[Decimal]
+		E, F Info[Decimal]
+	}
+	v.B.Value = "old"
+	if err := json.Unmarshal([]byte(`{"A":"x","B":{"en":"x"},"C":"2026-12-22 00:00","D":"-","E":1e-3,"F":null}`), &v); err != nil {
+		t.Fatal(err)
+	}
+	if v.A.Value != "x" || v.B.Value != "" || !v.C.Value.IsZero() || v.D.Value != "" || v.E.Value != "0.001" || v.F.Value != "" {
+		t.Errorf("got %+v", v)
+	}
+}
+
+func TestMap(t *testing.T) {
+	for in, want := range map[string]int{`[]`: 0, `{}`: 0, `{"1":2}`: 1} {
+		var m Map[int64, int]
+		if err := json.Unmarshal([]byte(in), &m); err != nil || m == nil || len(m) != want {
+			t.Errorf("%s: got %v, %v", in, m, err)
 		}
+	}
+	for _, in := range []string{`[1]`, `[{}]`, `"x"`, `{"a":1}`} {
+		m := Map[int64, int]{1: 1}
+		if err := json.Unmarshal([]byte(in), &m); err == nil {
+			t.Errorf("%s: got %v, want an error", in, m)
+		}
+	}
+	m := Map[int64, int]{1: 1}
+	if err := json.Unmarshal([]byte(`null`), &m); err != nil || m != nil {
+		t.Errorf("null: got %v, %v", m, err)
 	}
 }
 

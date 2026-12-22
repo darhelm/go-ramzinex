@@ -63,6 +63,27 @@ func TestMarkets(t *testing.T) {
 	}
 }
 
+func TestMarketSuspendedIsRequired(t *testing.T) {
+	for _, value := range []string{`null`, ``} {
+		field := `"is_temporarily_suspended":` + value + `,`
+		if value == "" {
+			field = ""
+		}
+		list, _ := newClient(t, reply(200, `{"status":0,"data":{"pairs":[{`+field+`"id":11}]}}`))
+		if got, err := list.Markets(t.Context()); err == nil {
+			t.Errorf("got %+v, want an error", got)
+		}
+		one, _ := newClient(t, reply(200, `{"status":0,"data":{"pair":{`+field+`"id":11}}}`))
+		if got, err := one.Market(t.Context(), 11); err == nil {
+			t.Errorf("got %+v, want an error", got)
+		}
+	}
+	c, _ := newClient(t, reply(200, `{"status":0,"data":{"pair":{"is_temporarily_suspended":true,"id":11}}}`))
+	if got, err := c.Market(t.Context(), 11); err != nil || !got.Suspended {
+		t.Errorf("got %+v, %v", got, err)
+	}
+}
+
 func TestMarket(t *testing.T) {
 	c, srv := newClient(t, reply(200, fixture(t, "pair.json")))
 	got, err := c.Market(t.Context(), 11)
@@ -209,14 +230,23 @@ func TestTickers(t *testing.T) {
 		1001: {"0", "0", "0", "0", "0", "0", "0"},
 	})
 
+	// One odd value does not hide the other markets.
+	c, _ = newClient(t, reply(200, `{"status":0,"data":{"1":{"open":null,"close":"-","highest":{}},"2":{"close":5}}}`))
+	got, err = c.Tickers(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(t, got, map[int64]Ticker{1: {}, 2: {Close: "5"}})
+
 	for _, body := range []string{
-		strings.Replace(fixture(t, "tickers.json"), `"open":1149`, `"open":null`, 1),
-		strings.Replace(fixture(t, "tickers.json"), `"changePercent"`, `"change_percent"`, 1),
-		strings.Replace(fixture(t, "tickers.json"), `"close":0`, `"close":"-"`, 1),
+		strings.ReplaceAll(fixture(t, "tickers.json"), `"close"`, `"last"`), // Another shape.
+		`{"status":0,"data":{"1":{"close":5},"2":[]}}`,
+		`{"status":0,"data":{"x":{"close":5}}}`,
+		`{"status":0,"data":[]}`,
 	} {
 		c, _ := newClient(t, reply(200, body))
 		if got, err := c.Tickers(t.Context()); err == nil {
-			t.Errorf("got %+v, want an error", got)
+			t.Errorf("%s: got %+v, want an error", body, got)
 		}
 	}
 }

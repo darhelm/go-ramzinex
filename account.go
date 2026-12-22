@@ -114,8 +114,8 @@ func (w *feeWire) UnmarshalJSON(b []byte) error {
 
 type feesEnvelope struct {
 	envelope[struct {
-		Quotes  map[string]feeWire `json:"quotes"`
-		Markets map[int64]feeWire  `json:"special_markets"`
+		Quotes  wire.Map[string, feeWire] `json:"quotes"`
+		Markets wire.Map[int64, feeWire]  `json:"special_markets"`
 	}]
 }
 

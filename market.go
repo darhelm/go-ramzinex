@@ -70,7 +70,7 @@ type marketWire struct {
 	DemoEnabled bool               `json:"demo_enabled"`
 	Slug        string             `json:"slug"`
 	P2PEnabled  bool               `json:"is_p2p_enabled"`
-	Suspended   bool               `json:"is_temporarily_suspended"`
+	Suspended   *bool              `json:"is_temporarily_suspended"`
 	CryptoBox   int                `json:"crypto_box"`
 	Products    MarketProducts     `json:"trading_hub"`
 }
@@ -80,6 +80,16 @@ type marketCurrencyWire struct {
 	Symbol       Text   `json:"symbol"`
 	StandardName string `json:"standard_name"`
 	Precision    int    `json:"precision"`
+}
+
+func (w marketWire) check() error {
+	if w.ID == 0 {
+		return errors.New("pair has no id")
+	}
+	if w.Suspended == nil { // It must not look like a market that is open.
+		return fmt.Errorf("pair %d does not say whether it is suspended", w.ID)
+	}
+	return nil
 }
 
 func (w marketWire) market() Market {
@@ -93,7 +103,7 @@ func (w marketWire) market() Market {
 		PricePrecision: w.PricePrecision,
 		Base:           MarketCurrency(w.Base),
 		Quote:          MarketCurrency(w.Quote),
-		Suspended:      w.Suspended,
+		Suspended:      *w.Suspended,
 		P2PEnabled:     w.P2PEnabled,
 		DemoEnabled:    w.DemoEnabled,
 		CryptoBox:      w.CryptoBox,
@@ -111,7 +121,15 @@ func (e *marketsEnvelope) check() error {
 	if err := e.envelope.check(); err != nil {
 		return err
 	}
-	return checkList("pairs", e.Data.Pairs, func(w marketWire) int64 { return w.ID })
+	if e.Data.Pairs == nil {
+		return errors.New("response has no pairs")
+	}
+	for _, w := range e.Data.Pairs {
+		if err := w.check(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type marketEnvelope struct {
@@ -124,10 +142,7 @@ func (e *marketEnvelope) check() error {
 	if err := e.envelope.check(); err != nil {
 		return err
 	}
-	if e.Data.Pair.ID == 0 {
-		return errors.New("response has no pair")
-	}
-	return nil
+	return e.Data.Pair.check()
 }
 
 // checkList returns an error if a list is missing or has an entry without ID.
@@ -418,7 +433,8 @@ func (c *Client) Trades(ctx context.Context, pairID int64) ([]Trade, error) {
 	return trades, nil
 }
 
-// Ticker holds the statistics of a market for the last 24 hours.
+// Ticker holds the statistics of a market for the last 24 hours. A value that the
+// API does not send is empty.
 type Ticker struct {
 	Open          string
 	Close         string // The latest price.
@@ -430,24 +446,24 @@ type Ticker struct {
 }
 
 type tickerWire struct {
-	Open          wire.Decimal `json:"open"`
-	Close         wire.Decimal `json:"close"`
-	High          wire.Decimal `json:"highest"`
-	Low           wire.Decimal `json:"lowest"`
-	BaseVolume    wire.Decimal `json:"baseVolume"`
-	QuoteVolume   wire.Decimal `json:"quoteVolume"`
-	ChangePercent wire.Decimal `json:"changePercent"`
+	Open          wire.Info[wire.Decimal] `json:"open"`
+	Close         wire.Info[wire.Decimal] `json:"close"`
+	High          wire.Info[wire.Decimal] `json:"highest"`
+	Low           wire.Info[wire.Decimal] `json:"lowest"`
+	BaseVolume    wire.Info[wire.Decimal] `json:"baseVolume"`
+	QuoteVolume   wire.Info[wire.Decimal] `json:"quoteVolume"`
+	ChangePercent wire.Info[wire.Decimal] `json:"changePercent"`
 }
 
 func (w tickerWire) ticker() Ticker {
 	return Ticker{
-		Open:          string(w.Open),
-		Close:         string(w.Close),
-		High:          string(w.High),
-		Low:           string(w.Low),
-		BaseVolume:    string(w.BaseVolume),
-		QuoteVolume:   string(w.QuoteVolume),
-		ChangePercent: string(w.ChangePercent),
+		Open:          string(w.Open.Value),
+		Close:         string(w.Close.Value),
+		High:          string(w.High.Value),
+		Low:           string(w.Low.Value),
+		BaseVolume:    string(w.BaseVolume.Value),
+		QuoteVolume:   string(w.QuoteVolume.Value),
+		ChangePercent: string(w.ChangePercent.Value),
 	}
 }
 
@@ -459,14 +475,15 @@ func (e *tickersEnvelope) check() error {
 	if err := e.envelope.check(); err != nil {
 		return err
 	}
-	for id, w := range *e.Data {
-		t := w.ticker()
-		if err := wire.Present("open", t.Open, "close", t.Close, "highest", t.High, "lowest", t.Low,
-			"baseVolume", t.BaseVolume, "quoteVolume", t.QuoteVolume, "changePercent", t.ChangePercent); err != nil {
-			return fmt.Errorf("pair %d: %w", id, err)
+	if len(*e.Data) == 0 {
+		return nil
+	}
+	for _, w := range *e.Data {
+		if w.Close.Value != "" {
+			return nil
 		}
 	}
-	return nil
+	return errors.New("no ticker has a close price")
 }
 
 // Tickers returns the 24-hour statistics of all markets by pair ID. Some IDs may

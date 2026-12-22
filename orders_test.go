@@ -290,7 +290,7 @@ func TestOrder(t *testing.T) {
 	checkPrivate(t, srv, "GET", "/v1.0/exchange/users/me/orders2/593992781", "")
 	check(t, *got, Order{
 		ID: 593992781, PairID: 411, Pair: "silly dragon/rial", Side: SideSell, Type: OrderTypeLimit, State: OrderStateOpen,
-		Price: "28999", Amount: "1452.36", QuoteAmount: "42116987", AveragePrice: "28999.001996681403",
+		Price: "28999", Amount: "1452.35", QuoteAmount: "42116987", AveragePrice: "28999.001996681403",
 		Filled: "0", FilledPercent: "0", TotalPayment: "0.00", NetReceived: "0", Fee: "0", FeeCurrencyID: 2,
 		CreatedAt: time.Date(2024, 3, 25, 10, 39, 49, 0, time.UTC),
 	})
@@ -298,14 +298,11 @@ func TestOrder(t *testing.T) {
 
 func TestOrders(t *testing.T) {
 	c, srv := newClient(t, reply(200, fixture(t, "orders.json")))
-	got, err := c.Orders(t.Context(), OrdersQuery{
-		PairIDs: []int64{11, 46}, Side: SideSell, State: OrderStateFilled, Offset: 20, Limit: 10,
-	})
+	got, err := c.Orders(t.Context(), OrdersQuery{PairIDs: []int64{11, 46}, Offset: 20, Limit: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkPrivate(t, srv, "POST", "/v1.0/exchange/users/me/orders3",
-		`{"pairs":[11,46],"isBuy":false,"states":3,"offset":20,"limit":10}`)
+	checkPrivate(t, srv, "POST", "/v1.0/exchange/users/me/orders3", `{"pairs":[11,46],"offset":20,"limit":10}`)
 	if got.Total != 729 || len(got.Orders) != 2 {
 		t.Fatalf("got %d of %d orders", len(got.Orders), got.Total)
 	}
@@ -315,7 +312,7 @@ func TestOrders(t *testing.T) {
 		TotalPayment: "2.00", NetReceived: "1319977", Fee: "3308.21", FeeCurrencyID: 2,
 		ReferenceID: "bd802366-1af0-4c0c-a862-6a2675cb5091", CreatedAt: time.Date(2024, 10, 22, 14, 41, 15, 0, time.UTC),
 	})
-	if o := got.Orders[1]; o.Amount != "70.46" || o.Side != SideBuy || o.TotalPayment != "0" || o.NetReceived != "0.00" {
+	if o := got.Orders[1]; o.Amount != "70.45" || o.Side != SideBuy || o.TotalPayment != "0" || o.NetReceived != "0.00" {
 		t.Errorf("got %+v", o)
 	}
 }
@@ -349,15 +346,59 @@ func TestOrdersRetried(t *testing.T) {
 	})
 }
 
+func orderRow(id, pair int, side string, state int) string {
+	return fmt.Sprintf(`{"id":%d,"pair_id":%d,"type_en":%q,"status_id":%d,"amount_nr":1,"filled_nr":0}`, id, pair, side, state)
+}
+
+// If the exchange ignored a filter, the caller would act on the wrong orders.
+func TestOrdersIgnoredFilter(t *testing.T) {
+	body := `{"status":0,"count":1,"data":[` + orderRow(1, 11, SideSell, OrderStateFilled) + `]}`
+	for name, tt := range map[string]struct {
+		query OrdersQuery
+		ok    bool
+	}{
+		"no filter":   {OrdersQuery{}, true},
+		"fits":        {OrdersQuery{PairIDs: []int64{12, 11}, Side: SideSell, State: OrderStateFilled}, true},
+		"other side":  {OrdersQuery{Side: SideBuy}, false},
+		"other pair":  {OrdersQuery{PairIDs: []int64{12}}, false},
+		"other state": {OrdersQuery{State: OrderStateOpen}, false},
+	} {
+		c, srv := newClient(t, reply(200, body))
+		page, err := c.Orders(t.Context(), tt.query)
+		if (err == nil) != tt.ok || !tt.ok && (page != nil || !strings.Contains(err.Error(), "ignored the filter")) {
+			t.Errorf("%s: got %+v, %v", name, page, err)
+		}
+		if name == "fits" && srv.only(t).body != `{"pairs":[12,11],"isBuy":false,"states":3}` {
+			t.Errorf("sent %s", srv.only(t).body)
+		}
+	}
+}
+
+// The amount is the exact one as far as the exchange tells it, never the rounded
+// text, and an odd informative field does not make the orders unreadable.
+func TestOrderFields(t *testing.T) {
+	strict := `"id":1,"pair_id":2,"type_en":"buy","status_id":3,"amount_nr":0.00001234,"filled_nr":1e-8`
+	c, _ := newClient(t, reply(200, `{"status":0,"count":2,"data":[
+		{`+strict+`,"amount":"0.00 btc","total_payment":"1.2 million rial","net_received":5,"created_at_ms":"03-08-01 18:11",
+		 "pair":{"en":"x"},"type_v2_all_lang":"limit","stop_price":{},"commission_currency_id":"IRR","order_price_nr":"-","reference_id":[1]},
+		{`+strict+`}]}`))
+	page, err := c.Orders(t.Context(), OrdersQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Order{ID: 1, PairID: 2, Side: SideBuy, State: OrderStateFilled, Amount: "0.00001234", Filled: "0.00000001"}
+	check(t, page.Orders, []Order{want, want})
+}
+
 func TestOrdersBadRows(t *testing.T) {
-	good := `{"id":1,"pair_id":11,"type_en":"buy","status_id":1,"amount":"1 usdt","filled_nr":0,"created_at_ms":1729608075}`
+	good := `{"id":1,"pair_id":11,"type_en":"buy","status_id":1,"amount_nr":1.5,"filled_nr":0}`
 	c, _ := newClient(t, reply(200, `{"status":0,"count":1,"data":[`+good+`]}`))
 	if _, err := c.Orders(t.Context(), OrdersQuery{}); err != nil {
 		t.Fatal(err)
 	}
 	for old, bad := range map[string]string{
 		`"id":1,`: ``, `"pair_id":11`: `"pair_id":0`, `"buy"`: `"خرید"`, `"status_id":1`: `"status_id":null`,
-		`"1 usdt"`: `"usdt"`, `"amount":"1 usdt"`: `"amount":null`, `"filled_nr":0`: `"filled_nr":null`, `1729608075`: `"x"`,
+		`1.5`: `"1.5 usdt"`, `"amount_nr":1.5`: `"amount":"1.5 usdt"`, `"filled_nr":0`: `"filled_nr":null`,
 	} {
 		row := strings.Replace(good, old, bad, 1)
 		c, _ := newClient(t, reply(200, `{"status":0,"count":1,"data":[`+row+`]}`))
@@ -371,40 +412,124 @@ func TestOrdersBadRows(t *testing.T) {
 	}
 }
 
-// orderPages serves orders 1..total in pages of at most size.
-func orderPages(t *testing.T, total, size int) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		var q struct{ Offset, Limit, States int }
-		if err := json.NewDecoder(r.Body).Decode(&q); err != nil || q.States != OrderStateOpen {
-			t.Errorf("got query %+v, %v", q, err)
-		}
-		var rows []string
-		for id := q.Offset + 1; id <= min(q.Offset+min(q.Limit, size), total); id++ {
-			rows = append(rows, fmt.Sprintf(`{"id":%d,"pair_id":11,"type_en":"buy","status_id":1,"amount":"1 usdt","filled_nr":0}`, id))
-		}
-		_, _ = fmt.Fprintf(w, `{"status":0,"count":%d,"data":[%s]}`, total, strings.Join(rows, ","))
+// openOrders is a server with a list of open orders. After each page, change may
+// change the list.
+type openOrders struct {
+	ids    []int
+	size   int // Most orders on one page.
+	change func(l *openOrders, offset int)
+}
+
+func (l *openOrders) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	var q struct{ Offset, Limit, States int }
+	if json.NewDecoder(r.Body).Decode(&q) != nil || q.States != OrderStateOpen {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	rows := []string{}
+	for i := q.Offset; i < min(q.Offset+min(q.Limit, l.size), len(l.ids)); i++ {
+		rows = append(rows, orderRow(l.ids[i], 11, SideBuy, OrderStateOpen))
+	}
+	_, _ = fmt.Fprintf(w, `{"status":0,"count":%d,"data":[%s]}`, len(l.ids), strings.Join(rows, ","))
+	if l.change != nil {
+		l.change(l, q.Offset)
 	}
 }
 
+func ids(from, to int) []int {
+	list := []int{}
+	for id := from; id <= to; id++ {
+		list = append(list, id)
+	}
+	return list
+}
+
 func TestOpenOrders(t *testing.T) {
-	// The server may allow fewer orders per page than requested.
-	c, srv := newClient(t, orderPages(t, 25, 10))
-	got, err := c.OpenOrders(t.Context(), 11)
-	if err != nil || len(got) != 25 || got[0].ID != 1 || got[24].ID != 25 {
-		t.Errorf("got %d orders, %v", len(got), err)
+	list := func(ids []int, size int) *openOrders { return &openOrders{ids: ids, size: size} }
+	for _, tt := range []struct {
+		total, size, requests int
+	}{{0, 100, 1}, {1, 100, 1}, {100, 100, 1}, {101, 100, 2}, {250, 100, 3}, {25, 10, 3}} {
+		c, srv := newClient(t, list(ids(1, tt.total), tt.size).ServeHTTP)
+		got, err := c.OpenOrders(t.Context(), 11)
+		if err != nil || got == nil || len(got) != tt.total || srv.count() != tt.requests {
+			t.Errorf("%+v: got %d orders in %d requests, %v", tt, len(got), srv.count(), err)
+		}
+		for i, order := range got {
+			if order.ID != int64(i+1) {
+				t.Fatalf("%+v: order %d has ID %d", tt, i, order.ID)
+			}
+		}
+		if tt.total == 25 && srv.calls[1].body != `{"pairs":[11],"states":1,"offset":9,"limit":100}` {
+			t.Errorf("second page: %s", srv.calls[1].body)
+		}
 	}
-	if srv.count() != 3 || srv.calls[1].body != `{"pairs":[11],"states":1,"offset":10,"limit":100}` {
-		t.Errorf("got %+v", srv.calls)
+}
+
+// An order that stays open must never be missing, however the pages shift.
+func TestOpenOrdersWhileTheyChange(t *testing.T) {
+	once := func(f func(l *openOrders)) func(*openOrders, int) {
+		done := false
+		return func(l *openOrders, _ int) {
+			if !done {
+				done = true
+				f(l)
+			}
+		}
+	}
+	for name, change := range map[string]func(*openOrders, int){
+		"one closes":                         once(func(l *openOrders) { l.ids = l.ids[1:] }),
+		"one opens":                          once(func(l *openOrders) { l.ids = append([]int{998}, l.ids...) }),
+		"one closes, one opens at the end":   once(func(l *openOrders) { l.ids = append(l.ids[1:], 151) }),
+		"one closes, one opens at the start": once(func(l *openOrders) { l.ids = append([]int{999}, l.ids[:149]...) }),
+		"all close":                          once(func(l *openOrders) { l.ids = nil }),
+	} {
+		l := &openOrders{ids: ids(1, 150), size: 100, change: change}
+		c, _ := newClient(t, l.ServeHTTP)
+		got, err := c.OpenOrders(t.Context())
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		found := map[int64]bool{}
+		for _, order := range got {
+			found[order.ID] = true
+		}
+		if len(found) != len(got) || len(got) != len(l.ids) {
+			t.Errorf("%s: got %d orders, %d different, want %d", name, len(got), len(found), len(l.ids))
+		}
+		for _, id := range l.ids {
+			if !found[int64(id)] && id < 998 {
+				t.Errorf("%s: open order %d is missing", name, id)
+			}
+		}
 	}
 
-	c, _ = newClient(t, orderPages(t, 0, 10))
-	if got, err := c.OpenOrders(t.Context()); err != nil || got == nil || len(got) != 0 {
-		t.Errorf("no orders: got %v, %v", got, err)
+	for name, l := range map[string]*openOrders{
+		"always changing": {ids: ids(1, 150), size: 100, change: func(l *openOrders, _ int) { l.ids = l.ids[1:] }},
+		"no progress":     {ids: ids(1, 5), size: 1},
+		"empty pages":     {ids: ids(1, 5), size: 0},
+	} {
+		c, srv := newClient(t, l.ServeHTTP)
+		got, err := c.OpenOrders(t.Context())
+		if got != nil || !errors.Is(err, errListChanged) || srv.count() > 2*openOrdersAttempts {
+			t.Errorf("%s: got %d orders, %v after %d requests", name, len(got), err, srv.count())
+		}
 	}
 
-	// A list that never ends is an error, not a partial result.
-	c, _ = newClient(t, orderPages(t, 1000, 1))
-	if got, err := c.OpenOrders(t.Context()); err == nil {
-		t.Errorf("got %d orders, want an error", len(got))
+	for name, body := range map[string]string{
+		"same order twice":    `{"status":0,"count":2,"data":[` + orderRow(1, 11, SideBuy, 1) + `,` + orderRow(1, 11, SideBuy, 1) + `]}`,
+		"more than the total": `{"status":0,"count":0,"data":[` + orderRow(1, 11, SideBuy, 1) + `]}`,
+		"no total":            `{"status":0,"data":[]}`,
+		"another state":       `{"status":0,"count":1,"data":[` + orderRow(1, 11, SideBuy, 3) + `]}`,
+	} {
+		c, _ := newClient(t, reply(200, body))
+		if got, err := c.OpenOrders(t.Context()); err == nil || got != nil {
+			t.Errorf("%s: got %v, %v", name, got, err)
+		}
+	}
+
+	c, srv := newClient(t, reply(400, ``))
+	if _, err := c.OpenOrders(t.Context()); err == nil || srv.count() != 1 {
+		t.Errorf("another error was repeated: %v, %d requests", err, srv.count())
 	}
 }
