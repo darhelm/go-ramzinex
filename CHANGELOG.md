@@ -67,12 +67,14 @@ fmt.Println(id)
 
 ### Added
 
-- The package `stream` with live order books and trades over a WebSocket.
+- The package `stream` with live order books and trades over a WebSocket. It tells when the client has stopped for good, when a
+  subscription has ended and when messages were lost, and slow handlers do not disturb the connection.
 - `Currencies`, `Currency`, `Candles` and `Fees`.
 - Retries for reads. Orders and cancellations are never repeated.
 - `ErrOutcomeUnknown` and `OutcomeError` for orders and cancellations that may have taken effect although the call failed.
 - A pause of five seconds after a failed login.
-- `Client` and `Options` hide credentials when they are printed, logged or written as JSON.
+- `Client` and `Options` hide credentials when they are printed, logged or written as JSON, and
+  `NewClient` refuses options that were written this way.
 - The errors `ErrNoCredentials`, `ErrUnauthorized`, `ErrRateLimited` and `ErrNotFound`.
 - Validation of orders before they are sent.
 - Tests, examples and continuous integration.
@@ -87,6 +89,7 @@ fmt.Println(id)
 - `BestPrice` reads both response formats and rejects an unknown side.
 - `Orders` sends a POST request with a JSON body, as documented, and can filter sell orders.
 - A failure sent with HTTP 200 is an error. It was taken for a success.
+- Market data without required values, or for another market or currency than requested, is an error.
 - Error messages are read as text or as an object with English and Persian texts.
 - An amount step or price below 1 is no longer lost in an integer or a `float64`.
 - The access token is renewed when it expires.

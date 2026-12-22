@@ -10,9 +10,15 @@ import (
 )
 
 func Example() {
+	stopped := make(chan string, 1)
 	client, err := stream.New(stream.Options{
-		OnDisconnect: func(d stream.Disconnect) { log.Println("disconnected:", d.Reason) },
-		OnError:      func(err error) { log.Println(err) },
+		OnDisconnect: func(d stream.Disconnect) {
+			log.Println("disconnected:", d.Reason)
+			if !d.Reconnecting { // The server forbids another attempt.
+				stopped <- d.Reason
+			}
+		},
+		OnError: func(err error) { log.Println(err) },
 	})
 	if err != nil {
 		log.Fatal(err)
@@ -30,5 +36,5 @@ func Example() {
 	if err := client.Connect(context.Background()); err != nil {
 		log.Fatal(err)
 	}
-	select {}
+	log.Println("the live data has stopped:", <-stopped)
 }

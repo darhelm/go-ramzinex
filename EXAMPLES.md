@@ -200,9 +200,20 @@ fmt.Println(price)
 ## Live order book
 
 ```go
+stopped := make(chan string, 1)
 live, err := stream.New(stream.Options{
-	OnDisconnect: func(d stream.Disconnect) { log.Println("disconnected:", d.Reason) },
-	OnError:      func(err error) { log.Println(err) },
+	OnDisconnect: func(d stream.Disconnect) {
+		log.Println("disconnected:", d.Reason)
+		if !d.Reconnecting { // The server forbids another attempt.
+			stopped <- d.Reason
+		}
+	},
+	OnError: func(err error) {
+		log.Println(err)
+		if errors.Is(err, stream.ErrMessagesLost) {
+			log.Println("the last order book may be old: read it with client.OrderBook")
+		}
+	},
 })
 if err != nil {
 	return err
@@ -220,5 +231,12 @@ if err != nil {
 if err := live.Connect(ctx); err != nil {
 	return err
 }
-<-ctx.Done()
+select {
+case <-ctx.Done():
+	return ctx.Err()
+case reason := <-stopped:
+	return errors.New("the live data has stopped: " + reason)
+}
 ```
+
+A client that has stopped can be started again with `Connect`. Its subscriptions are kept.

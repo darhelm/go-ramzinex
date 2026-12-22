@@ -61,7 +61,7 @@ client, err := ramzinex.NewClient(ramzinex.Options{
 
 The client exchanges them for an access token at the first private call and renews the token when it expires. There is nothing
 else to call. After a failed login, private calls fail for five seconds before the client tries again. A `Client` and its
-`Options` do not show the credentials when they are printed, logged or written as JSON.
+`Options` do not show the credentials when they are printed, logged or written as JSON. Of a URL they show only the scheme and host.
 
 ## Endpoints
 
@@ -99,8 +99,17 @@ The package `github.com/darhelm/go-ramzinex/stream` receives live updates. No cr
 | `SubscribeTrades` | `last-trades:{id}` | The latest trades after each trade |
 
 It answers the server's pings, reconnects after a failure and subscribes again. `Options.OnDisconnect` and `Options.OnConnect`
-report interruptions. `Options.OnError` reports failed attempts and refusals, including those that are tried again. A handler that
-panics ends the program, as in any goroutine.
+report interruptions. `Options.OnError` reports failed attempts and refusals, including those that are tried again.
+
+- **The client can stop for good.** It does so if the server forbids another attempt, with the close code 1009, 3500 to 3999 or
+  4500 to 4999, or if it breaks the protocol. `OnDisconnect` then gets `Reconnecting: false`, and nothing arrives until you call
+  `Connect` again. Do not wait without checking this: [EXAMPLES.md](EXAMPLES.md) shows how.
+- **A single subscription can end too.** `OnError` reports it with the name of the channel. Subscribe again to go on.
+- **Missed messages:** if `OnError` gets `ErrMessagesLost`, the server could not send what was missed during an interruption. The
+  next change arrives as usual, but the last book you have may be old: read it again with `OrderBook`.
+- **Slow handlers:** handlers and callbacks run one after another. A slow one does not disturb the connection, but data gets old
+  while it waits. If 10,000 messages wait, nothing more is read until there is room, and the server may end the connection.
+- A handler that panics ends the program, as in any goroutine.
 
 ## Configuration
 
