@@ -1,110 +1,149 @@
 package ramzinex
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"strconv"
-
-	t "github.com/darhelm/go-ramzinex/types"
+	"net/http"
+	"net/url"
+	"strings"
 )
 
-type GoRamzinexError struct {
-	Message string
-	Err     error
-}
+// Errors to test for with [errors.Is].
+var (
+	// ErrNoCredentials is returned by private calls when Options has no
+	// APIKey and APISecret.
+	ErrNoCredentials = errors.New("ramzinex: APIKey and APISecret are required")
 
-func (e *GoRamzinexError) Error() string {
-	if e.Err != nil {
-		return fmt.Sprintf("%s: %v", e.Message, e.Err)
-	}
-	return e.Message
-}
+	// ErrUnauthorized matches an [APIError] with HTTP status 401.
+	ErrUnauthorized = errors.New("ramzinex: unauthorized")
 
-func (e *GoRamzinexError) Unwrap() error { return e.Err }
+	// ErrRateLimited matches an [APIError] with HTTP status 429.
+	ErrRateLimited = errors.New("ramzinex: rate limited")
 
-type RequestError struct {
-	GoRamzinexError
-	Operation string
-}
+	// ErrNotFound matches an [APIError] with HTTP status 404. The market data
+	// host answers 400 instead for an unknown pair ID.
+	ErrNotFound = errors.New("ramzinex: not found")
+)
 
+// maxErrorBody is how much of a response body an error keeps.
+const maxErrorBody = 4 << 10
+
+// APIError is a failure reported by Ramzinex: an HTTP status outside 2xx, or a
+// non-zero status in the body of an HTTP 200 response.
 type APIError struct {
-	GoRamzinexError
-
-	Status int16 `json:"status"`
-
-	Description struct {
-		En string `json:"en"`
-		Fa string `json:"fa"`
-	} `json:"description"`
-
-	Data       []interface{} `json:"data"`
-	StatusCode int
-
-	Fields map[string][]string
+	StatusCode int    // HTTP status.
+	Code       string // The "status" field of the body, such as "-9". Empty if absent.
+	Message    string // English if available, else Persian, else the HTTP status text.
+	Body       []byte // Response body, cut to 4 KiB.
 }
 
-func parseErrorResponse(statusCode int, respBody []byte) *APIError {
-	apiErr := &APIError{
-		StatusCode: statusCode,
-		Fields:     make(map[string][]string),
+func (e *APIError) Error() string {
+	if e.Code == "" {
+		return fmt.Sprintf("ramzinex: %s (HTTP %d)", e.Message, e.StatusCode)
 	}
-
-	var base t.ErrorResponse
-	_ = json.Unmarshal(respBody, &base)
-
-	if base.Status != 0 {
-		apiErr.Status = base.Status
-		apiErr.Fields["status"] = []string{strconv.Itoa(int(base.Status))}
-	}
-
-	if base.Description.En != "" {
-		apiErr.Fields["description.en"] = []string{base.Description.En}
-
-		apiErr.Message = base.Description.En
-		apiErr.GoRamzinexError.Message = base.Description.En
-	}
-
-	if base.Description.Fa != "" {
-		apiErr.Fields["description.fa"] = []string{base.Description.Fa}
-	}
-
-	if base.Data != nil {
-		items := make([]string, 0, len(base.Data))
-		for _, item := range base.Data {
-			items = append(items, fmt.Sprintf("%v", item))
-		}
-		apiErr.Fields["data"] = items
-	}
-
-	raw := map[string]any{}
-	_ = json.Unmarshal(respBody, &raw)
-
-	for k, v := range raw {
-
-		if _, exists := apiErr.Fields[k]; exists {
-			continue
-		}
-
-		switch val := v.(type) {
-		case string:
-			apiErr.Fields[k] = []string{val}
-
-		case []any:
-			strs := make([]string, 0, len(val))
-			for _, x := range val {
-				strs = append(strs, fmt.Sprintf("%v", x))
-			}
-			apiErr.Fields[k] = strs
-
-		default:
-			apiErr.Fields[k] = []string{fmt.Sprintf("%v", val)}
-		}
-	}
-
-	if apiErr.Message == "" {
-		apiErr.Message = fmt.Sprintf("Ramzinex API error (%d)", statusCode)
-		apiErr.GoRamzinexError.Message = apiErr.Message
-	}
-
-	return apiErr
+	return fmt.Sprintf("ramzinex: %s (HTTP %d, code %s)", e.Message, e.StatusCode, e.Code)
 }
+
+// Is reports whether the error matches one of the package's sentinel errors.
+func (e *APIError) Is(target error) bool {
+	switch target {
+	case ErrUnauthorized:
+		return e.StatusCode == http.StatusUnauthorized
+	case ErrRateLimited:
+		return e.StatusCode == http.StatusTooManyRequests
+	case ErrNotFound:
+		return e.StatusCode == http.StatusNotFound
+	}
+	return false
+}
+
+// DecodeError is a response with a 2xx status that reports no failure but
+// cannot be read. The request was received, so an order may have been placed.
+type DecodeError struct {
+	StatusCode int    // HTTP status.
+	Code       string // The "status" field of the body, "0" for success. Empty if unreadable.
+	Body       []byte // Response body, cut to 4 KiB.
+	Err        error
+}
+
+func (e *DecodeError) Error() string {
+	return fmt.Sprintf("cannot read the response (HTTP %d): %v", e.StatusCode, e.Err)
+}
+
+// Unwrap returns the cause.
+func (e *DecodeError) Unwrap() error { return e.Err }
+
+// newAPIError builds an APIError from any response body. Known bodies are
+//
+//	{"status":-9,"description":{"en":"...","fa":"..."}}
+//	{"status":404,"message":{"en":"...","fa":"..."}}
+//	{"error":"..."}, sometimes followed by a second JSON object
+//	{"message":"..."}
+//	an HTML page
+func newAPIError(statusCode int, body []byte) *APIError {
+	e := &APIError{StatusCode: statusCode, Body: errorBody(body)}
+	fields := objectFields(body)
+	e.Code = jsonText(fields["status"])
+	for _, key := range []string{"description", "message", "error"} {
+		if e.Message = messageText(fields[key]); e.Message != "" {
+			return e
+		}
+	}
+	if statusCode < 200 || statusCode > 299 {
+		e.Message = http.StatusText(statusCode)
+	}
+	if e.Message == "" {
+		e.Message = "request failed"
+	}
+	return e
+}
+
+func errorBody(body []byte) []byte {
+	return bytes.Clone(body[:min(len(body), maxErrorBody)])
+}
+
+// objectFields returns the fields of a JSON object, or nil for any other body.
+// A Decoder, unlike json.Unmarshal, ignores what follows the first object.
+func objectFields(body []byte) map[string]json.RawMessage {
+	var fields map[string]json.RawMessage
+	if json.NewDecoder(bytes.NewReader(body)).Decode(&fields) != nil {
+		return nil
+	}
+	return fields
+}
+
+// messageText reads a message sent as a string or as {"en":"...","fa":"..."}.
+func messageText(raw json.RawMessage) string {
+	var s string
+	if json.Unmarshal(raw, &s) != nil {
+		var text Text
+		_ = json.Unmarshal(raw, &text)
+		if s = text.En; strings.TrimSpace(s) == "" {
+			s = text.Fa
+		}
+	}
+	return strings.TrimSpace(s)
+}
+
+// jsonText returns a JSON string or number as text, and "" for anything else.
+func jsonText(raw json.RawMessage) string {
+	var n json.Number // Also accepts a quoted number.
+	_ = json.Unmarshal(raw, &n)
+	return n.String()
+}
+
+// networkError marks a failed exchange of a request and a response. Its text
+// leaves out the URL that *url.Error adds.
+type networkError struct{ err error }
+
+func (e networkError) Error() string {
+	var urlErr *url.Error
+	if errors.As(e.err, &urlErr) {
+		return urlErr.Err.Error()
+	}
+	return e.err.Error()
+}
+
+func (e networkError) Unwrap() error { return e.err }
