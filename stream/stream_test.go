@@ -432,6 +432,175 @@ func TestConnectWhileReconnecting(t *testing.T) {
 	connect(t, c, s)
 }
 
+// hangUps are ways to end a connection before it is accepted, after which the
+// client tries again.
+var hangUps = map[string]func(*serverConn){
+	"dropped":    func(c *serverConn) { _ = c.ws.NetConn().Close() },
+	"close 3005": func(c *serverConn) { c.close(3005, "again") },
+	"close 1011": func(c *serverConn) { c.close(1011, "internal error") },
+}
+
+// A server may accept the WebSocket and end it before it answers. Every such
+// attempt is reported once, and Connect names the reason.
+func TestHangUpBeforeAnswer(t *testing.T) {
+	for name, hangUp := range hangUps {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := newServer(t)
+			var attempts atomic.Int32
+			s.hangUp = func(c *serverConn) bool {
+				if attempts.Add(1) > 2 {
+					return false
+				}
+				hangUp(c)
+				return true
+			}
+			c, e := newClient(t, s.url())
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			result := make(chan error, 1)
+			go func() { result <- c.Connect(ctx) }()
+			if err := receive(t, e.errors, "OnError"); !errors.Is(err, errNotAccepted) {
+				t.Errorf("got %v", err)
+			}
+			cancel()
+			if err := receive(t, result, "result of Connect"); !errors.Is(err, errNotAccepted) || !errors.Is(err, context.Canceled) {
+				t.Errorf("Connect returned %v", err)
+			}
+			connect(t, c, s)
+			if err := receive(t, e.errors, "second OnError"); !errors.Is(err, errNotAccepted) {
+				t.Errorf("got %v", err)
+			}
+			none(t, e.errors, "third error for two attempts")
+			none(t, e.disconnects, "OnDisconnect")
+		})
+	}
+}
+
+func TestHangUpDuringReconnection(t *testing.T) {
+	for name, hangUp := range hangUps {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := newServer(t)
+			var attempts atomic.Int32
+			s.hangUp = func(c *serverConn) bool {
+				if attempts.Add(1) != 2 {
+					return false
+				}
+				hangUp(c)
+				return true
+			}
+			c, e := newClient(t, s.url())
+			conn := connect(t, c, s)
+			receive(t, e.connects, "OnConnect")
+			none(t, e.errors, "error")
+			_ = conn.ws.NetConn().Close()
+			receive(t, e.disconnects, "OnDisconnect")
+			if err := receive(t, e.errors, "OnError"); !errors.Is(err, errNotAccepted) {
+				t.Errorf("got %v", err)
+			}
+			receive(t, e.connects, "second OnConnect")
+			none(t, e.errors, "second error for one attempt")
+			none(t, e.disconnects, "second OnDisconnect")
+		})
+	}
+}
+
+// A close code that forbids another attempt ends Connect.
+func TestHangUpForGood(t *testing.T) {
+	s := newServer(t)
+	s.hangUp = func(c *serverConn) bool { c.close(3500, "invalid token"); return true }
+	c, e := newClient(t, s.url())
+	ctx, cancel := context.WithTimeout(t.Context(), wait)
+	defer cancel()
+	var cause *centrifuge.Error
+	if err := c.Connect(ctx); ctx.Err() != nil || !errors.As(err, &cause) || cause.Code != 3500 {
+		t.Errorf("got %v", err)
+	}
+	receive(t, e.disconnects, "OnDisconnect")
+	none(t, e.errors, "error")
+}
+
+// The reports of attempts that were not accepted follow the same rules as other
+// callbacks: they wait for a running handler, and may end the client.
+func TestHangUpCallbacks(t *testing.T) {
+	s := newServer(t)
+	s.hangUp = func(c *serverConn) bool { hangUps["dropped"](c); return true }
+	for _, end := range []string{"Close", "Unsubscribe", "Connect"} {
+		var c *Client
+		var sub *Subscription
+		done := make(chan struct{}, 8)
+		c, err := New(Options{URL: s.url(), Dial: dialLoopback, OnError: func(error) {
+			switch end {
+			case "Close":
+				c.Close()
+			case "Unsubscribe":
+				sub.Unsubscribe()
+			case "Connect": // It cannot succeed from here, but must end with its context.
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+				defer cancel()
+				if err := c.Connect(ctx); err == nil {
+					t.Error("Connect succeeded")
+				}
+			}
+			done <- struct{}{}
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sub = must(t)(c.SubscribeOrderBook(11, func(ramzinex.OrderBook) {}))
+		go func() { _ = c.Connect(t.Context()) }()
+		receive(t, done, "end of OnError with "+end)
+		if end == "Close" {
+			time.Sleep(300 * time.Millisecond) // Longer than the first delays.
+			none(t, done, "OnError after Close")
+		} else {
+			receive(t, done, "next OnError with "+end)
+		}
+		c.Close()
+	}
+
+	// While a handler runs, the report waits, and Close drops it.
+	c, e := newClient(t, s.url())
+	inHandler, release := make(chan struct{}), make(chan struct{})
+	go c.call(func() { close(inHandler); <-release })
+	receive(t, inHandler, "handler")
+	go func() { _ = c.Connect(t.Context()) }()
+	time.Sleep(500 * time.Millisecond)
+	none(t, e.errors, "OnError while a handler runs")
+	c.Close()
+	close(release)
+	none(t, e.errors, "OnError after Close")
+}
+
+// Connect names only a cause of the attempts since the last connection.
+func TestOldCauseIsForgotten(t *testing.T) {
+	s := newServer(t)
+	var dials atomic.Int32
+	c, err := New(Options{URL: s.url(), Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		switch dials.Add(1) {
+		case 1:
+			return nil, errors.New("old cause")
+		case 2:
+			return dialLoopback(ctx, network, addr)
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	conn := connect(t, c, s)
+	_ = conn.ws.NetConn().Close()
+	waitFor(t, func() bool { return dials.Load() == 3 })
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	if err := c.Connect(ctx); !errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "last attempt") {
+		t.Errorf("got %v", err)
+	}
+}
+
 func TestConnectRefused(t *testing.T) {
 	s := newServer(t)
 	s.connect = `"error":{"code":101,"message":"unauthorized"}`

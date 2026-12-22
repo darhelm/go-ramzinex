@@ -36,6 +36,8 @@ const handshakeTimeout = 10 * time.Second
 // ErrClosed is returned after [Client.Close].
 var ErrClosed = errors.New("ramzinex: stream is closed")
 
+var errNotAccepted = errors.New("the connection ended before the server accepted it")
+
 // Options configures a [Client]. The zero value works.
 type Options struct {
 	// URL is the WebSocket endpoint. Default: [DefaultURL].
@@ -50,13 +52,18 @@ type Options struct {
 	// reconnections.
 	OnConnect func()
 
-	// OnDisconnect is called when an established connection is lost, or refused
-	// for good. Updates may be missed until the next OnConnect.
+	// OnDisconnect is called when an established connection is lost, or when the
+	// client gives up. Updates may be missed until the next OnConnect.
 	OnDisconnect func(Disconnect)
 
 	// OnError is called for failed connection attempts, for messages that
 	// cannot be read, which are dropped, and for subscriptions that the server
-	// refuses or ends. A temporary refusal is reported too, and then retried.
+	// refuses or ends. A temporary refusal is reported too, and then retried. An
+	// attempt that the server ends without an answer is reported when the next
+	// one starts.
+	//
+	// The errors wrap a *Error of the package centrifuge if the server has sent a
+	// code, and a TransportError of that package if no connection was possible.
 	OnError func(error)
 }
 
@@ -64,7 +71,7 @@ type Options struct {
 type Disconnect struct {
 	Code         int // The WebSocket close code, or a small number for a local cause.
 	Reason       string
-	Reconnecting bool // False if the server refused further connections.
+	Reconnecting bool // False if the client gave up. Connect starts over.
 }
 
 // Client is a WebSocket connection with its subscriptions. It is safe for
@@ -74,16 +81,21 @@ type Client struct {
 	conn *centrifuge.Client
 	stop context.CancelFunc // Ends a connection attempt.
 
-	mu      sync.Mutex
-	state   state
-	lastErr error         // The latest error of the connection. Cleared when state changes.
-	changed chan struct{} // Closed and replaced when state changes.
+	// handling is held while a handler or callback runs. The library calls from
+	// one goroutine, but dial from another.
+	handling sync.Mutex
+
+	mu         sync.Mutex
+	state      state
+	changed    chan struct{} // Closed and replaced when state changes.
+	lastErr    error         // The latest error since state changed.
+	unanswered bool          // The latest attempt has a connection, but no answer or error yet.
 }
 
 type state int
 
 const (
-	idle state = iota // Not started, or refused by the server.
+	idle state = iota // Not started, or given up.
 	connecting
 	connected
 	closed
@@ -105,7 +117,7 @@ func New(opts Options) (*Client, error) {
 	config := centrifuge.Config{
 		Name:             "go-ramzinex",
 		Version:          ramzinex.Version,
-		NetDialContext:   dialUntil(life, opts.Dial),
+		NetDialContext:   c.dial(life),
 		HandshakeTimeout: handshakeTimeout,
 	}
 	if opts.Dial != nil {
@@ -126,20 +138,20 @@ func New(opts Options) (*Client, error) {
 		c.disconnected(Disconnect{Code: int(e.Code), Reason: e.Reason, Reconnecting: true})
 	})
 	c.conn.OnDisconnected(func(e centrifuge.DisconnectedEvent) {
-		c.setState(idle, fmt.Errorf("refused by the server: %w", &centrifuge.Error{Code: e.Code, Message: e.Reason}))
+		c.setState(idle, fmt.Errorf("the connection has ended for good: %w", &centrifuge.Error{Code: e.Code, Message: e.Reason}))
 		c.disconnected(Disconnect{Code: int(e.Code), Reason: e.Reason})
 	})
-	c.conn.OnError(func(e centrifuge.ErrorEvent) {
-		c.mu.Lock()
-		c.lastErr = e.Error
-		c.mu.Unlock()
-		c.fail(e.Error)
-	})
+	c.conn.OnError(func(e centrifuge.ErrorEvent) { c.connectionError(e.Error) })
 	return c, nil
 }
 
-// dialUntil makes connection attempts end with life.
-func dialUntil(life context.Context, dial func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
+// dial returns the function that opens the connection of each attempt, until life
+// ends.
+//
+// The library reports no error if a connection ends before the server has
+// answered the connect command. The next attempt shows that this has happened.
+func (c *Client) dial(life context.Context) func(context.Context, string, string) (net.Conn, error) {
+	dial := c.opts.Dial
 	if dial == nil {
 		dial = (&net.Dialer{}).DialContext
 	}
@@ -147,7 +159,20 @@ func dialUntil(life context.Context, dial func(context.Context, string, string) 
 		ctx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		defer context.AfterFunc(life, cancel)()
-		return dial(ctx, network, addr)
+
+		c.mu.Lock()
+		unanswered := c.unanswered
+		c.mu.Unlock()
+		if unanswered {
+			c.connectionError(errNotAccepted)
+		}
+		conn, err := dial(ctx, network, addr)
+		if err == nil {
+			c.mu.Lock()
+			c.unanswered = true
+			c.mu.Unlock()
+		}
+		return conn, err
 	}
 }
 
@@ -207,7 +232,7 @@ func (c *Client) setState(s state, err error) bool {
 	if c.state == closed {
 		return false
 	}
-	c.state, c.lastErr = s, err
+	c.state, c.lastErr, c.unanswered = s, err, false
 	close(c.changed)
 	c.changed = make(chan struct{})
 	return true
@@ -219,9 +244,10 @@ func (c *Client) isClosed() bool {
 	return c.state == closed
 }
 
-// call runs a handler or callback unless the client is closed. The library calls
-// from one goroutine, so they never overlap.
+// call runs a handler or callback unless the client is closed.
 func (c *Client) call(f func()) {
+	c.handling.Lock()
+	defer c.handling.Unlock()
 	if !c.isClosed() {
 		f()
 	}
@@ -231,6 +257,14 @@ func (c *Client) disconnected(d Disconnect) {
 	if c.opts.OnDisconnect != nil {
 		c.call(func() { c.opts.OnDisconnect(d) })
 	}
+}
+
+// connectionError records and reports why an attempt or the connection failed.
+func (c *Client) connectionError(err error) {
+	c.mu.Lock()
+	c.lastErr, c.unanswered = err, false
+	c.mu.Unlock()
+	c.fail(err)
 }
 
 func (c *Client) fail(err error) {

@@ -26,6 +26,10 @@ type server struct {
 	// connect answers a connect command. If it is empty, there is no answer.
 	connect string
 
+	// hangUp ends a connection instead of answering its connect command, if it
+	// returns true.
+	hangUp func(*serverConn) bool
+
 	// subscribe answers a subscribe command. Default: an empty success.
 	subscribe func(channel string) string
 
@@ -81,6 +85,9 @@ func (s *server) serve(w http.ResponseWriter, r *http.Request) {
 			}
 			switch {
 			case c.Connect != nil:
+				if s.hangUp != nil && s.hangUp(conn) {
+					return
+				}
 				if s.connect != "" {
 					conn.send(fmt.Sprintf(`{"id":%d,%s}`, c.ID, s.connect))
 				}
