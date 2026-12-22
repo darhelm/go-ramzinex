@@ -116,6 +116,10 @@ func refused(err error) bool {
 	if e.Code != "" && (code == 0 || code >= 200 && code <= 299) {
 		return false // The body reports a success.
 	}
+	switch strings.ToLower(messageText(objectFields(e.Body)["status"])) {
+	case "ok", "success":
+		return false
+	}
 	if e.StatusCode == http.StatusUnauthorized {
 		return true
 	}
