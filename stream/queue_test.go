@@ -148,6 +148,7 @@ func TestCloseWithFullQueue(t *testing.T) {
 			}
 		}))
 		conn := connect(t, c, s)
+		receive(t, s.commands, "subscribe command")
 		for i := range 20 {
 			conn.send(push("orderbook:11", bookData, i+1))
 		}
@@ -178,6 +179,7 @@ func TestUnreadableMessagesAreLimited(t *testing.T) {
 	c.queue.limit = 3
 	must(t)(c.SubscribeOrderBook(11, func(ramzinex.OrderBook) {}))
 	conn := connect(t, c, s)
+	receive(t, s.commands, "subscribe command")
 	for i := range 20 {
 		conn.send(push("orderbook:11", `{}`, i+1))
 	}
