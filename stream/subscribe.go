@@ -77,18 +77,27 @@ func subscribe[T any](c *Client, kind string, pairID int64, handler func(T), dec
 		return nil, ErrClosed
 	}
 	channel := fmt.Sprintf("%s:%d", kind, pairID)
+	s := &Subscription{client: c}
+	asked := false
 	sub, err := c.conn.NewSubscription(channel, centrifuge.SubscriptionConfig{
 		// Asking to recover from the start makes the server send the latest
 		// message at once. Without it, nothing arrives until the next change,
 		// which can take hours in a quiet market.
+		//
+		// The library asks again only if the server refuses the last position
+		// (error 112), and does not report that. The exchange has not done so.
 		GetState: func(centrifuge.SubscriptionGetStateEvent) (centrifuge.StreamPosition, error) {
+			if asked {
+				s.fail(fmt.Errorf("%s: the server cannot continue from the last message, some may be lost", channel))
+			}
+			asked = true
 			return centrifuge.StreamPosition{}, nil
 		},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("ramzinex: subscribe to %s: %w", channel, err)
 	}
-	s := &Subscription{client: c, sub: sub}
+	s.sub = sub
 	sub.OnPublication(func(e centrifuge.PublicationEvent) {
 		value, err := decode(e.Data)
 		if err != nil {

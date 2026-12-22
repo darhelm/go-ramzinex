@@ -287,6 +287,35 @@ func TestTemporaryRefusal(t *testing.T) {
 	none(t, e.errors, "error")
 }
 
+// Error 112 means that the server cannot continue from the last position.
+func TestUnrecoverablePosition(t *testing.T) {
+	s := newServer(t)
+	var asked atomic.Int32
+	s.subscribe = func(string) string {
+		if asked.Add(1) <= 2 {
+			return `"error":{"code":112,"message":"unrecoverable position"}`
+		}
+		return `"subscribe":{}`
+	}
+	c, e := newClient(t, s.url())
+	books := make(chan ramzinex.OrderBook, 8)
+	must(t)(c.SubscribeOrderBook(11, func(b ramzinex.OrderBook) { books <- b }))
+	conn := connect(t, c, s)
+	for range 2 {
+		if err := receive(t, e.errors, "error"); !strings.Contains(err.Error(), "orderbook:11: the server cannot continue") {
+			t.Errorf("got %v", err)
+		}
+	}
+	for range 3 {
+		if cmd := receive(t, s.commands, "subscribe command"); cmd.Subscribe == nil || cmd.Subscribe.Offset != 0 {
+			t.Errorf("got %+v", cmd)
+		}
+	}
+	conn.send(push("orderbook:11", bookData, 1))
+	receive(t, books, "order book")
+	none(t, e.errors, "third error")
+}
+
 // The exchange has not sent an expiry so far. If it does, the missing token must
 // not block a handler that calls Unsubscribe.
 func TestExpiringSubscriptionDoesNotBlock(t *testing.T) {
