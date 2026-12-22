@@ -350,26 +350,39 @@ func TestCloseDuringTraffic(t *testing.T) {
 	waitFor(t, func() bool { return connectionGoroutines() <= warmUp })
 }
 
-// A handler that unsubscribes while another goroutine closes the client.
-func TestCloseAndUnsubscribe(t *testing.T) {
+// The library must not be closed while a callback that calls into it is running:
+// it would wait for the callback while holding the lock the callback needs.
+func TestCloseWhileCallbackRuns(t *testing.T) {
 	before := connectionGoroutines()
-	for range 20 {
-		s := newServer(t)
-		c, _ := newClient(t, s.url())
-		inHandler := make(chan struct{})
-		var sub *Subscription
-		sub = must(t)(c.SubscribeOrderBook(11, func(ramzinex.OrderBook) {
-			close(inHandler)
-			runtime.Gosched()
-			sub.Unsubscribe()
-		}))
-		conn := connect(t, c, s)
-		receive(t, s.commands, "subscribe command")
-		conn.send(push("orderbook:11", bookData, 1))
-		receive(t, inHandler, "handler call")
-		c.Close()
+	s := newServer(t)
+	inCallback, closed, returned := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var c *Client
+	c, err := New(Options{URL: s.url(), Dial: dialLoopback, OnDisconnect: func(Disconnect) {
+		close(inCallback)
+		<-closed
+		time.Sleep(20 * time.Millisecond)
+		_ = c.conn.State() // As in a call to Unsubscribe that began before Close.
+		close(returned)
+	}})
+	if err != nil {
+		t.Fatal(err)
 	}
+	connect(t, c, s).close(3500, "refused")
+	receive(t, inCallback, "OnDisconnect")
+	c.Close() // Does not wait for the callback.
+	close(closed)
+	receive(t, returned, "end of the callback")
 	waitFor(t, func() bool { return connectionGoroutines() <= before })
+}
+
+func TestNoCallbackAfterClose(t *testing.T) {
+	s := newServer(t)
+	c, e := newClient(t, s.url())
+	connect(t, c, s)
+	receive(t, e.connects, "OnConnect")
+	c.Close()
+	none(t, e.disconnects, "OnDisconnect")
+	none(t, e.errors, "error")
 }
 
 func TestCloseUnused(t *testing.T) {

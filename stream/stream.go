@@ -207,8 +207,8 @@ func (c *Client) Close() {
 	c.stop()
 	_ = c.conn.Disconnect()
 	go func() {
-		// Wait for a running handler: the library would deadlock if it were closed
-		// while a handler calls Unsubscribe.
+		// Wait for a running callback. The library would hold its lock while
+		// waiting for it, and deadlock if the callback calls Unsubscribe.
 		c.handling.Lock()
 		c.handling.Unlock()
 		c.conn.Close()
