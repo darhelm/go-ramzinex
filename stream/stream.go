@@ -30,16 +30,8 @@ import (
 // DefaultURL is the public WebSocket endpoint.
 const DefaultURL = "wss://websocket.ramzinex.ir/websocket"
 
-const (
-	// The library's default of one second is short for a distant server.
-	handshakeTimeout = 10 * time.Second
-
-	// The server announces a ping every 25 seconds and keeps to it within half
-	// a second. A connection without a ping for 25+10 seconds is replaced. The
-	// server itself closes a connection that does not answer a ping within 10
-	// seconds, with code 3012, "no pong".
-	maxPingDelay = 10 * time.Second
-)
+// The library's default of one second is short for a distant server.
+const handshakeTimeout = 10 * time.Second
 
 // ErrClosed is returned after [Client.Close].
 var ErrClosed = errors.New("ramzinex: stream is closed")
@@ -111,11 +103,10 @@ func New(opts Options) (*Client, error) {
 	life, stop := context.WithCancel(context.Background())
 	c := &Client{opts: &opts, stop: stop, changed: make(chan struct{})}
 	config := centrifuge.Config{
-		Name:               "go-ramzinex",
-		Version:            ramzinex.Version,
-		NetDialContext:     dialUntil(life, opts.Dial),
-		HandshakeTimeout:   handshakeTimeout,
-		MaxServerPingDelay: maxPingDelay,
+		Name:             "go-ramzinex",
+		Version:          ramzinex.Version,
+		NetDialContext:   dialUntil(life, opts.Dial),
+		HandshakeTimeout: handshakeTimeout,
 	}
 	if opts.Dial != nil {
 		config.Proxy = func(*http.Request) (*url.URL, error) { return nil, nil }
