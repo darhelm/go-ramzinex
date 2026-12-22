@@ -429,8 +429,11 @@ func TestConnectTemporaryError(t *testing.T) {
 	if err := receive(t, result, "result of Connect"); !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "internal server error") {
 		t.Errorf("got %v", err)
 	}
-	receive(t, s.conns, "connection")
-	receive(t, s.conns, "second attempt")
+	for range 2 { // One error for each attempt.
+		if err := receive(t, e.errors, "next OnError"); errors.Is(err, errNotAccepted) {
+			t.Errorf("got %v", err)
+		}
+	}
 	none(t, e.disconnects, "OnDisconnect")
 }
 
