@@ -60,7 +60,8 @@ client, err := ramzinex.NewClient(ramzinex.Options{
 ```
 
 The client exchanges them for an access token at the first private call and renews the token when it expires. There is nothing
-else to call.
+else to call. After a failed login, private calls fail for five seconds before the client tries again. A `Client` and its
+`Options` do not show the credentials when they are printed or logged.
 
 ## Endpoints
 
@@ -86,7 +87,7 @@ else to call.
 | `CancelAllOrders` | `POST /v1.0/exchange/users/me/cancelAllOpenOrders` | yes | Cancel all open orders, including margin and bot orders |
 | `Order` | `GET /v1.0/exchange/users/me/orders2/{id}` | yes | One order |
 | `Orders` | `POST /v1.0/exchange/users/me/orders3` | yes | Orders by market, side and state, in pages |
-| `OpenOrders` | `POST /v1.0/exchange/users/me/orders3` | yes | All open orders |
+| `OpenOrders` | `POST /v1.0/exchange/users/me/orders3` | yes | All orders in the state open |
 
 ### WebSocket
 
@@ -98,7 +99,7 @@ The package `github.com/darhelm/go-ramzinex/stream` receives live updates. No cr
 | `SubscribeTrades` | `last-trades:{id}` | The latest trades after each trade |
 
 It answers the server's pings, reconnects after a failure and subscribes again. `Options.OnDisconnect` and `Options.OnConnect`
-report interruptions.
+report interruptions. A handler that panics ends the program, as in any goroutine.
 
 ## Configuration
 
@@ -113,7 +114,8 @@ report interruptions.
 | `MaxRetries` | 2 | Repeats of a failed read; a negative value turns them off |
 
 Every call takes a `context.Context`, which also limits the retries. Reads are repeated after network errors, HTTP 429 and
-HTTP 5xx, with a growing random delay or the one from `Retry-After`. Orders and cancellations are sent once and never repeated.
+HTTP 5xx, with a growing random delay or the one from `Retry-After`. If the context would end before the next attempt, the call
+returns at once. Orders and cancellations are sent once and never repeated.
 A `Client` is safe for concurrent use.
 
 ## Error handling
@@ -131,15 +133,35 @@ case err != nil:
 }
 ```
 
-`ErrUnauthorized` and `ErrRateLimited` work in the same way. A successful response that cannot be read is a `DecodeError`. If
-`PlaceOrder` fails with anything but an `APIError` that has a `Code`, the order may exist: check `OpenOrders` before trying again.
+`ErrUnauthorized` and `ErrRateLimited` work in the same way. A successful response that cannot be read is a `DecodeError`.
+
+### Orders with an unknown outcome
+
+After a timeout, a lost connection, HTTP 408 or 5xx, or a reply that makes no sense, an order may exist although `PlaceOrder`
+failed. The error then matches `ErrOutcomeUnknown`; after any other error, no order was placed. The same goes for `CancelOrder` and
+`CancelAllOrders`.
+
+The API has no client order ID, so placing the order again can duplicate it. First find out what happened, with a new context:
+
+1. If the error is an `OutcomeError` with an `OrderID`, call `Order`.
+2. Otherwise call `Orders` for the market, without a state, and compare the side, time and amount. `OpenOrders` is not enough: an
+   order that was filled at once is not in it.
+3. Compare the balances with those from before.
+
+Finding nothing right after a timeout proves nothing, as the order may still be on its way. [EXAMPLES.md](EXAMPLES.md) has the code.
 
 ## Notes
 
 - **Units:** prices in markets quoted in rial are in rial. One toman is 10 rial.
-- **Numbers:** prices and amounts are decimal strings, digit for digit as sent. They are never converted to floating point.
-- **Market orders:** `Amount` is what to spend, in the quote currency, for a buy, and what to sell, in the base currency, for a
-  sell.
+- **Numbers:** prices and amounts are decimal strings with the value that was sent, never converted to floating point.
+- **Amounts of orders:** the exchange may cut `Order.Amount` to the precision of the currency: an order for 70.459818 can come back
+  as 70.45. `TotalPayment` and `NetReceived` are rounded, up or down, and empty if the exchange sends them in an unknown format.
+- **Market orders:** `OrderRequest.Amount` is what to sell, in the base currency, for a sell, and what to spend, in the quote
+  currency, for a buy. The documentation says so for markets quoted in rial only. Try a market quoted in tether with little first.
+- **Partially filled orders** have a state of their own in the documentation. `OpenOrders` returns only the state open; get the
+  others with `Orders` and `OrderStatePartiallyFilled`.
+- **Side filter:** the documentation calls the field `isBuy` in one place and `isbuy` in another. The client sends `isBuy`. If the
+  exchange ignored it, or another filter, `Orders` returns an error; leave `Side` empty then and filter the result.
 - **Symbols:** markets are addressed by ID. Only `Candles` takes `Market.Symbol`, such as `usdtirr`.
 - **Rate limits:** Ramzinex documents none.
 - **Hosts:** order books, trades, tickers, best prices and candles are served by a separate host. The main host answers 404 for them.

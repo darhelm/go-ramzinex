@@ -67,15 +67,56 @@ id, err := client.PlaceOrder(ctx, ramzinex.OrderRequest{
 	Price:  "2900000", // Rial for one tether.
 	Amount: "10",      // Tether.
 })
-var apiErr *ramzinex.APIError
-if errors.As(err, &apiErr) && apiErr.Code != "" {
-	return fmt.Errorf("rejected: %s", apiErr.Message)
+if errors.Is(err, ramzinex.ErrOutcomeUnknown) {
+	return fmt.Errorf("the order may exist, look for it: %w", err)
 }
 if err != nil {
-	return fmt.Errorf("unknown outcome, check the open orders: %w", err)
+	return fmt.Errorf("not placed: %w", err)
 }
 fmt.Println("placed", id)
 ```
+
+## Look for an order with an unknown outcome
+
+`orderErr` is the error of `PlaceOrder`, `order` the request and `started` the time just before it was sent.
+
+```go
+// The context of the order may have ended, so use a new one.
+ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+defer cancel()
+
+var outcome *ramzinex.OutcomeError
+if errors.As(orderErr, &outcome) && outcome.OrderID > 0 {
+	found, err := client.Order(ctx, outcome.OrderID)
+	if err != nil {
+		return err
+	}
+	fmt.Println("placed", found.ID, found.State, found.Filled)
+	return nil
+}
+
+// All states: an order that was filled at once is not open.
+page, err := client.Orders(ctx, ramzinex.OrdersQuery{PairIDs: []int64{order.PairID}, Limit: 50})
+if err != nil {
+	return err
+}
+for _, o := range page.Orders {
+	// Allow for a difference between the clocks. An unknown time is zero.
+	recent := o.CreatedAt.IsZero() || o.CreatedAt.After(started.Add(-time.Minute))
+	if o.Side == order.Side && recent {
+		fmt.Println("compare with the request:", o.ID, o.State, o.Price, o.Amount, o.QuoteAmount, o.CreatedAt)
+	}
+}
+
+balances, err := client.Balances(ctx)
+if err != nil {
+	return err
+}
+fmt.Println("compare with the balances before:", balances)
+```
+
+The amount can be a little lower than requested, because the exchange may cut it. For a market buy it is what was bought, not what was
+to be spent. If nothing fits, the order may still be on its way: look again later. Placing it again can duplicate it.
 
 ## Buy at the market price
 
@@ -87,7 +128,7 @@ id, err := client.PlaceOrder(ctx, ramzinex.OrderRequest{
 	Amount: "5000000", // Rial to spend.
 })
 if err != nil {
-	return err
+	return err // Perhaps placed: see above.
 }
 order, err := client.Order(ctx, id)
 if err != nil {
@@ -99,8 +140,12 @@ fmt.Println(order.Filled, order.AveragePrice)
 ## Cancel an order
 
 ```go
-if err := client.CancelOrder(ctx, id); err != nil {
-	return err
+err := client.CancelOrder(ctx, id)
+if errors.Is(err, ramzinex.ErrOutcomeUnknown) {
+	return fmt.Errorf("perhaps canceled, check client.Order: %w", err)
+}
+if err != nil {
+	return fmt.Errorf("not canceled: %w", err)
 }
 ```
 

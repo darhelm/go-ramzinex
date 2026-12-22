@@ -69,6 +69,9 @@ fmt.Println(id)
 - The package `stream` with live order books and trades over a WebSocket.
 - `Currencies`, `Currency`, `Candles` and `Fees`.
 - Retries for reads. Orders and cancellations are never repeated.
+- `ErrOutcomeUnknown` and `OutcomeError` for orders and cancellations that may have taken effect although the call failed.
+- A pause of five seconds after a failed login.
+- `Client` and `Options` hide credentials when they are printed or logged.
 - The errors `ErrNoCredentials`, `ErrUnauthorized`, `ErrRateLimited` and `ErrNotFound`.
 - Validation of orders before they are sent.
 - Tests, examples and continuous integration.

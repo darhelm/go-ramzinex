@@ -6,11 +6,13 @@
 //
 // Markets and currencies are identified by numeric IDs, listed by
 // [Client.Markets] and [Client.Currencies]. Prices and amounts are decimal
-// strings with the digits the exchange sent. Prices in markets quoted in rial
+// strings with the value the exchange sent. Prices in markets quoted in rial
 // are in rial, not toman. Times are in UTC.
 //
-// A response that cannot be read completely is an error, never a zero value.
-// Failures reported by the exchange are of type [APIError].
+// A response without its essential fields is an error, never a zero value.
+// Failures reported by the exchange are of type [APIError]. An error of an order
+// or a cancellation that matches [ErrOutcomeUnknown] may have taken effect: see
+// [Client.PlaceOrder].
 //
 // Live updates over a WebSocket are in the package
 // [github.com/darhelm/go-ramzinex/stream].

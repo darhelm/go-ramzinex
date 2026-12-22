@@ -67,12 +67,11 @@ func ExampleClient_PlaceOrder() {
 		Price:  "2900000",
 		Amount: "10",
 	})
-	var apiErr *ramzinex.APIError
 	switch {
-	case errors.As(err, &apiErr) && apiErr.Code != "":
-		log.Fatal("rejected: ", apiErr.Message)
+	case errors.Is(err, ramzinex.ErrOutcomeUnknown):
+		log.Fatal("the order may exist, look for it with Orders: ", err)
 	case err != nil:
-		log.Fatal("unknown outcome, check the open orders: ", err)
+		log.Fatal("not placed: ", err)
 	}
 	fmt.Println(id)
 }

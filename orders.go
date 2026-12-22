@@ -90,9 +90,9 @@ func (e *placedEnvelope) check() error {
 // duplicate it. Instead, with a new context:
 //
 //   - If [OutcomeError] has an OrderID, call [Client.Order].
-//   - Otherwise call [Client.Orders] for the market and side, in all states, and
-//     look for the time and amount. [Client.OpenOrders] is not enough: it leaves
-//     out an order that was filled at once.
+//   - Otherwise call [Client.Orders] for the market, without a state, and look
+//     for the side, time and amount. [Client.OpenOrders] is not enough: it
+//     leaves out an order that was filled at once.
 //   - Compare the balances with those from before.
 //
 // Finding nothing right after a timeout proves nothing: the order may still be on
@@ -337,7 +337,7 @@ func (q OrdersQuery) matches(w orderWire) bool {
 
 // Orders returns one page of the account's orders. An order that does not fit the
 // query is an error: the documentation is not consistent about the name of the
-// side filter, which could be ignored.
+// side filter, so the exchange could ignore it. Leave Side empty then.
 //
 // https://docs.ramzinex.ir/#operation/ordersId
 func (c *Client) Orders(ctx context.Context, q OrdersQuery) (*OrdersPage, error) {
