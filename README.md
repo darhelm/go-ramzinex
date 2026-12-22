@@ -139,8 +139,7 @@ case err != nil:
 ### Orders with an unknown outcome
 
 After a timeout, a lost connection, HTTP 408 or 5xx, or a reply that makes no sense, an order may exist although `PlaceOrder`
-failed. The error then matches `ErrOutcomeUnknown`; after any other error, no order was placed. The same goes for `CancelOrder` and
-`CancelAllOrders`.
+failed. The error then matches `ErrOutcomeUnknown`; after any other error, no order was placed. The same goes for `CancelOrder`.
 
 The API has no client order ID, so placing the order again can duplicate it. First find out what happened, with a new context:
 
@@ -150,6 +149,9 @@ The API has no client order ID, so placing the order again can duplicate it. Fir
 3. Compare the balances with those from before.
 
 Finding nothing right after a timeout proves nothing, as the order may still be on its way. [EXAMPLES.md](EXAMPLES.md) has the code.
+
+For `CancelAllOrders`, a failure reported by the exchange matches it too, because some orders may have been canceled before. Check
+`OpenOrders`. Only HTTP 401, 403 and 429 mean that nothing was canceled.
 
 ## Notes
 

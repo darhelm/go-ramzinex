@@ -148,12 +148,16 @@ func (c *Client) CancelOrder(ctx context.Context, orderID int64) error {
 
 // CancelAllOrders cancels every open order of the account in all markets,
 // including those of margin trading and of trading bots. The request is sent
-// once and never repeated. If the error matches [ErrOutcomeUnknown], some orders
-// may have been canceled.
+// once and never repeated.
+//
+// If the error matches [ErrOutcomeUnknown], some orders may have been canceled:
+// check [Client.OpenOrders]. That includes a failure reported by the exchange, as
+// the documentation does not say whether it can come halfway. Only a refusal of
+// the caller, with HTTP 401, 403 or 429, means that nothing was canceled.
 //
 // https://docs.ramzinex.ir/#operation/cancelAllOrdersId
 func (c *Client) CancelAllOrders(ctx context.Context) error {
-	r := request{method: http.MethodPost, path: "/v1.0/exchange/users/me/cancelAllOpenOrders", private: true, write: true}
+	r := request{method: http.MethodPost, path: "/v1.0/exchange/users/me/cancelAllOpenOrders", private: true, write: true, partial: true}
 	return c.do(ctx, r, new(ack))
 }
 

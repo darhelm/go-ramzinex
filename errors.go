@@ -84,7 +84,8 @@ func (e *DecodeError) Unwrap() error { return e.Err }
 // [Client.CancelAllOrders] if the request may have taken effect: after a network
 // error or timeout, HTTP 408, 5xx or 3xx, and a reply that cannot be read or
 // contradicts itself. It matches [ErrOutcomeUnknown]. [Client.PlaceOrder] tells
-// how to find out.
+// how to find out. For [Client.CancelAllOrders] it also covers most refusals,
+// because some orders may have been canceled before: check [Client.OpenOrders].
 //
 // Any other error means that nothing was changed.
 type OutcomeError struct {
@@ -126,6 +127,20 @@ func refused(err error) bool {
 		return code < 0 // The documented failures.
 	case e.StatusCode >= 400 && e.StatusCode <= 499:
 		return e.Code != "0" && code < 500
+	}
+	return false
+}
+
+// refusedAtOnce reports whether err is a refusal of the caller, which comes
+// before any work is done.
+func refusedAtOnce(err error) bool {
+	var e *APIError
+	if !errors.As(err, &e) {
+		return false
+	}
+	switch e.StatusCode {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests:
+		return true
 	}
 	return false
 }

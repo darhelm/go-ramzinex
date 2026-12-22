@@ -170,6 +170,7 @@ type request struct {
 	private    bool
 	retry      bool // Set only for reads.
 	write      bool // Changes something: see OutcomeError.
+	partial    bool // A write that may fail after a part of its work.
 	marketData bool // Served by the market data host.
 }
 
@@ -280,7 +281,7 @@ func (r request) outcome(err error, body []byte) error {
 		return nil
 	}
 	if r.write {
-		if id := orderID(body); id > 0 || !refused(err) {
+		if id := orderID(body); id > 0 || !refused(err) || r.partial && !refusedAtOnce(err) {
 			err = &OutcomeError{OrderID: id, Err: err}
 		}
 	}

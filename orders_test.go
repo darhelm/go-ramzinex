@@ -171,8 +171,12 @@ func TestWriteOutcome(t *testing.T) {
 				t.Errorf("%s, %s: sent %d times", e.name, tt.name, n)
 			}
 			var outcome *OutcomeError
-			if errors.Is(err, ErrOutcomeUnknown) != tt.unknown || errors.As(err, &outcome) != tt.unknown {
-				t.Errorf("%s, %s: unknown = %v: %v", e.name, tt.name, !tt.unknown, err)
+			unknown := tt.unknown
+			if e.name == "CancelAllOrders" { // Some orders may be canceled before a failure.
+				unknown = unknown || tt.status != 401 && tt.status != 403 && tt.status != 429
+			}
+			if errors.Is(err, ErrOutcomeUnknown) != unknown || errors.As(err, &outcome) != unknown {
+				t.Errorf("%s, %s: unknown = %v: %v", e.name, tt.name, !unknown, err)
 			}
 			if outcome != nil && outcome.OrderID != tt.id {
 				t.Errorf("%s, %s: order ID %d, want %d", e.name, tt.name, outcome.OrderID, tt.id)
@@ -189,6 +193,40 @@ func TestWriteOutcome(t *testing.T) {
 				t.Errorf("%s, %s: HTTP status %d, want %d", e.name, tt.name, status, tt.status)
 			}
 		}
+	}
+}
+
+// A failure of CancelAllOrders can come after a part of the orders was canceled,
+// unless the caller was refused.
+func TestCancelAllOrdersOutcome(t *testing.T) {
+	for _, tt := range []struct {
+		status  int
+		body    string
+		unknown bool
+	}{
+		{200, `{"status":-1,"description":{"en":"general error","fa":""}}`, true},
+		{200, `{"status":-3}`, true},
+		{400, `{"error":"bad"}`, true},
+		{404, ``, true},
+		{500, ``, true},
+		{401, ``, false},
+		{403, `{"status":-1}`, false},
+		{429, ``, false},
+		{403, `{"status":0}`, true}, // It contradicts itself.
+	} {
+		c, _ := newClient(t, reply(tt.status, tt.body))
+		err := c.CancelAllOrders(t.Context())
+		var cause *APIError
+		if errors.Is(err, ErrOutcomeUnknown) != tt.unknown || !errors.As(err, &cause) || cause.StatusCode != tt.status {
+			t.Errorf("%d %s: got %v", tt.status, tt.body, err)
+		}
+	}
+	public, err := NewClient(Options{BaseURL: "http://127.0.0.1:1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := public.CancelAllOrders(t.Context()); !errors.Is(err, ErrNoCredentials) || errors.Is(err, ErrOutcomeUnknown) {
+		t.Errorf("no credentials: got %v", err)
 	}
 }
 
