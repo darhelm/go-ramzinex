@@ -61,7 +61,7 @@ client, err := ramzinex.NewClient(ramzinex.Options{
 
 The client exchanges them for an access token at the first private call and renews the token when it expires. There is nothing
 else to call. After a failed login, private calls fail for five seconds before the client tries again. A `Client` and its
-`Options` do not show the credentials when they are printed or logged.
+`Options` do not show the credentials when they are printed, logged or written as JSON.
 
 ## Endpoints
 

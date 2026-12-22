@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -34,6 +35,10 @@ const (
 )
 
 // Options configures a [Client]. The zero value works for public market data.
+//
+// Options do not show the credentials when they are formatted, logged or written
+// as JSON. The exception is an unexported field of another struct: package fmt
+// cannot call methods there, and %+v of that struct prints everything.
 type Options struct {
 	// APIKey and APISecret are the key and the secret key shown when an API key
 	// is created on ramzinex.ir. Private calls need both.
@@ -79,8 +84,11 @@ func NewClient(opts Options) (*Client, error) {
 	if (opts.APIKey == "") != (opts.APISecret == "") {
 		return nil, errors.New("ramzinex: APIKey and APISecret must be set together")
 	}
-	if strings.ContainsAny(opts.APIKey+opts.APISecret, " \t\r\n") {
-		return nil, errors.New("ramzinex: APIKey or APISecret contains whitespace")
+	if !isToken(opts.APIKey) || !isToken(opts.APISecret) {
+		return nil, errors.New("ramzinex: APIKey or APISecret contains a space, a line break or another invalid character")
+	}
+	if strings.ContainsFunc(opts.UserAgent, unicode.IsControl) {
+		return nil, errors.New("ramzinex: UserAgent contains a control character")
 	}
 	if opts.Timeout < 0 {
 		return nil, errors.New("ramzinex: Timeout is negative")
@@ -121,6 +129,12 @@ func NewClient(opts Options) (*Client, error) {
 	}
 	c.http.CheckRedirect = sameHostRedirects(c.http.CheckRedirect)
 	return c, nil
+}
+
+// isToken reports whether s can be sent in a header: a request that cannot be
+// sent must not look like one with an unknown outcome.
+func isToken(s string) bool {
+	return !strings.ContainsFunc(s, func(r rune) bool { return r <= ' ' || r > '~' })
 }
 
 func checkURL(name, raw, fallback string) (string, error) {

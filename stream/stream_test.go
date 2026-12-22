@@ -3,6 +3,7 @@ package stream
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -873,10 +874,18 @@ func TestFormattingHidesPassword(t *testing.T) {
 	}
 	defer c.Close()
 	type bare Client
+	full := opts
+	full.Dial, full.OnConnect = dialLoopback, func() {}
+	type holder struct {
+		O Options
+		P *Options
+		C *Client
+	}
 	invalid := Options{URL: "wss://user:hunter2@127.0.0.1:x"}
 	query := Options{URL: "wss://127.0.0.1?token=hunter2"}
 	for name, value := range map[string]any{
 		"options": opts, "pointer": &opts, "invalid": invalid, "query": query, "client": c, "fields": (*bare)(c),
+		"with functions": full, "in a struct": holder{full, &full, c},
 	} {
 		text := fmt.Sprintf("%v %+v %#v", value, value, value)
 		if name != "fields" { // Without the methods, as for a copy in a private field.
@@ -884,11 +893,19 @@ func TestFormattingHidesPassword(t *testing.T) {
 			var log bytes.Buffer
 			slog.New(slog.NewTextHandler(&log, nil)).Info("x", "value", value)
 			slog.New(slog.NewJSONHandler(&log, nil)).Info("x", "value", value)
-			text += log.String()
+			data, err := json.Marshal(value)
+			if err != nil || strings.Contains(log.String(), "ERROR") {
+				t.Errorf("%s: %v, %s", name, err, log.String())
+			}
+			text += log.String() + string(data)
 		}
 		if strings.Contains(text, "hunter2") {
 			t.Errorf("%s shows the password: %s", name, text)
 		}
+	}
+	var read Options
+	if err := json.Unmarshal([]byte(`{"URL":"wss://a:b@c.test"}`), &read); err != nil || read.URL != "wss://a:b@c.test" {
+		t.Errorf("read %q, %v", read.URL, err)
 	}
 	if got := fmt.Sprint(c); got != "stream.Client(wss://user:xxxxx@127.0.0.1/ws)" {
 		t.Errorf("got %s", got)

@@ -133,8 +133,8 @@ func (c *Client) requestToken(ctx context.Context, call *tokenCall) {
 	if errors.As(err, &decodeErr) {
 		decodeErr.Body = nil // It may hold a valid token.
 	}
-	if err == nil && out.Data.Token == "" {
-		err = r.wrap(errors.New("response has no token"))
+	if err == nil && (out.Data.Token == "" || !isToken(out.Data.Token)) {
+		err = r.wrap(errors.New("response has no valid token"))
 	}
 
 	c.tokens.mu.Lock()

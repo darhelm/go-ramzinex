@@ -258,6 +258,7 @@ func TestNotSentIsNotUnknown(t *testing.T) {
 		"canceled before the login": {canceled, reply(200, `{}`), false},
 		"canceled after the login":  {canceled, reply(200, `{"status":0,"data":{"token":"t"}}`), true},
 		"login lost":                {t.Context(), broken(200, `{`), false},
+		"unusable token":            {t.Context(), reply(200, `{"status":0,"data":{"token":"a\nb"}}`), false},
 		"login failed":              {t.Context(), reply(500, `{"data":{"order_id":5}}`), false},
 	} {
 		for _, e := range endpoints {

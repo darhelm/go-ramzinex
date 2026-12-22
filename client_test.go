@@ -77,6 +77,14 @@ func TestNewClientBadOptions(t *testing.T) {
 		"key without secret":    {APIKey: testKey},
 		"secret without key":    {APISecret: testSecret},
 		"key with a line break": {APIKey: testKey + "\n", APISecret: testSecret},
+		"key with \\r":          {APIKey: testKey + "\r", APISecret: testSecret},
+		"secret with \\n":       {APIKey: testKey, APISecret: testSecret + "\n"},
+		"secret with \\r":       {APIKey: testKey, APISecret: testSecret + "\r"},
+		"key with a space":      {APIKey: " " + testKey, APISecret: testSecret},
+		"key with a zero byte":  {APIKey: testKey + "\x00", APISecret: testSecret},
+		"key with DEL":          {APIKey: testKey + "\x7f", APISecret: testSecret},
+		"key is not ASCII":      {APIKey: testKey + "é", APISecret: testSecret},
+		"user agent":            {UserAgent: "a\nb"},
 		"negative timeout":      {Timeout: -1},
 	} {
 		c, err := NewClient(opts)

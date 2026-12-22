@@ -1,10 +1,12 @@
 package ramzinex
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/url"
+	"time"
 )
 
 // secrets is only used through a pointer. Package fmt prints the address of a
@@ -16,12 +18,29 @@ type secrets struct {
 	marketDataURL string
 }
 
+// redacted returns the options without the credentials.
+func (o Options) redacted() Options {
+	o.APIKey, o.APISecret = hide(o.APIKey), hide(o.APISecret)
+	o.BaseURL, o.MarketDataURL = hidePassword(o.BaseURL), hidePassword(o.MarketDataURL)
+	return o
+}
+
 // String describes the options without the credentials.
 func (o Options) String() string {
 	type plain Options // Without this method.
-	o.APIKey, o.APISecret = hide(o.APIKey), hide(o.APISecret)
-	o.BaseURL, o.MarketDataURL = hidePassword(o.BaseURL), hidePassword(o.MarketDataURL)
-	return fmt.Sprintf("%+v", plain(o))
+	return fmt.Sprintf("%+v", plain(o.redacted()))
+}
+
+// MarshalJSON writes the options without the credentials and HTTPClient. Reading
+// options from JSON is not affected.
+func (o Options) MarshalJSON() ([]byte, error) {
+	o = o.redacted()
+	return json.Marshal(struct {
+		APIKey, APISecret, BaseURL, MarketDataURL string
+		Timeout                                   time.Duration
+		UserAgent                                 string
+		MaxRetries                                int
+	}{o.APIKey, o.APISecret, o.BaseURL, o.MarketDataURL, o.Timeout, o.UserAgent, o.MaxRetries})
 }
 
 // Format writes [Options.String] for every verb.
