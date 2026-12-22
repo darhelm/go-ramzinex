@@ -119,8 +119,9 @@ func New(opts Options) (*Client, error) {
 		opts.URL = DefaultURL
 	}
 	u, err := url.Parse(opts.URL)
-	// The library would take a comma for a list of endpoints.
-	if err != nil || u.Scheme != "wss" && u.Scheme != "ws" || u.Host == "" || strings.ContainsAny(opts.URL, ",?#") || strings.Contains(opts.URL, redactedText) {
+	// The library would take a comma for a list of endpoints, and it panics if the
+	// scheme has capital letters.
+	if err != nil || !strings.HasPrefix(opts.URL, "wss://") && !strings.HasPrefix(opts.URL, "ws://") || u.Host == "" || strings.ContainsAny(opts.URL, ",?#") || strings.Contains(opts.URL, redactedText) {
 		return nil, errors.New("ramzinex: URL must be a ws or wss URL without a query, fragment or comma")
 	}
 	life, stop := context.WithCancel(context.Background())
