@@ -12,6 +12,10 @@ import (
 	"github.com/darhelm/go-ramzinex/internal/wire"
 )
 
+// minUnsubscribeCode is the first code of those with which a server ends a
+// subscription that it had accepted.
+const minUnsubscribeCode = 2000
+
 // Subscription is one subscribed channel.
 type Subscription struct {
 	client *Client
@@ -69,8 +73,6 @@ func subscribe[T any](c *Client, kind string, pairID int64, handler func(T), dec
 	if handler == nil {
 		return nil, errors.New("ramzinex: handler is nil")
 	}
-	c.subs.Lock()
-	defer c.subs.Unlock()
 	if c.isClosed() {
 		return nil, ErrClosed
 	}
@@ -93,19 +95,24 @@ func subscribe[T any](c *Client, kind string, pairID int64, handler func(T), dec
 			s.fail(fmt.Errorf("%s: cannot read message: %w", channel, err))
 			return
 		}
-		c.handle(func() {
+		c.call(func() {
 			if !s.ended.Load() {
 				handler(value)
 			}
 		})
 	})
-	// OnError is not used: see the log settings in New.
+	sub.OnError(func(e centrifuge.SubscriptionErrorEvent) {
+		s.fail(fmt.Errorf("%s: %w", channel, e.Error))
+	})
 	sub.OnUnsubscribed(func(e centrifuge.UnsubscribedEvent) {
-		s.fail(fmt.Errorf("%s: subscription ended by the server: %s (code %d)", channel, e.Reason, e.Code))
+		// Lower codes follow a call of OnError, Unsubscribe or Close.
+		if e.Code >= minUnsubscribeCode {
+			s.fail(fmt.Errorf("%s: subscription ended by the server: %s (code %d)", channel, e.Reason, e.Code))
+		}
 		s.Unsubscribe()
 	})
 	if err := sub.Subscribe(); err != nil {
-		return nil, ErrClosed // The only cause.
+		return nil, ErrClosed // Close was called meanwhile.
 	}
 	return s, nil
 }
@@ -120,9 +127,7 @@ func (s *Subscription) fail(err error) {
 // returns, but one that is running may still finish. It may be called from a
 // handler, and more than once.
 func (s *Subscription) Unsubscribe() {
-	if s.ended.Swap(true) || s.client.isClosed() {
-		return
-	}
+	s.ended.Store(true)
 	_ = s.sub.Unsubscribe() // Fails only if the client is closed.
 	_ = s.client.conn.RemoveSubscription(s.sub)
 }

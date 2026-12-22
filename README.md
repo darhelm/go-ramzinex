@@ -12,7 +12,7 @@ An unofficial Go client for the spot API of the [Ramzinex](https://ramzinex.ir) 
 go get github.com/darhelm/go-ramzinex
 ```
 
-Go 1.25 or later is required.
+Go 1.26 or later is required.
 
 ## Quick start
 
@@ -99,7 +99,8 @@ The package `github.com/darhelm/go-ramzinex/stream` receives live updates. No cr
 | `SubscribeTrades` | `last-trades:{id}` | The latest trades after each trade |
 
 It answers the server's pings, reconnects after a failure and subscribes again. `Options.OnDisconnect` and `Options.OnConnect`
-report interruptions. A handler that panics ends the program, as in any goroutine.
+report interruptions. `Options.OnError` reports failed attempts and refusals, including those that are tried again. A handler that
+panics ends the program, as in any goroutine.
 
 ## Configuration
 

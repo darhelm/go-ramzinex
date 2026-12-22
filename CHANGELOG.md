@@ -10,6 +10,7 @@ calls used addresses that the exchange does not serve.
 
 ### Breaking changes
 
+- Go 1.26 or later is required.
 - There is one package. `types` and `utils` are gone.
 - Every call takes a `context.Context` first and returns the data itself, not a response with a status.
 - Prices and amounts are decimal strings, not `float64`. Times are `time.Time`.

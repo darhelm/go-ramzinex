@@ -64,7 +64,7 @@ type Options struct {
 
 	// OnError is called for failed connection attempts, for messages that
 	// cannot be read, which are dropped, and for subscriptions that the server
-	// refuses or ends. A temporary refusal is retried without a call.
+	// refuses or ends. A temporary refusal is reported too, and then retried.
 	OnError func(error)
 }
 
@@ -82,12 +82,9 @@ type Client struct {
 	conn *centrifuge.Client
 	stop context.CancelFunc // Ends a connection attempt.
 
-	handling sync.Mutex // Held while a handler or callback runs.
-	subs     sync.Mutex // Held while a subscription starts. Handlers may need it: never wait for one with it.
-
 	mu      sync.Mutex
 	state   state
-	lastErr error         // Why the latest connection attempt failed.
+	lastErr error         // The latest error of the connection. Cleared when state changes.
 	changed chan struct{} // Closed and replaced when state changes.
 }
 
@@ -119,12 +116,6 @@ func New(opts Options) (*Client, error) {
 		NetDialContext:     dialUntil(life, opts.Dial),
 		HandshakeTimeout:   handshakeTimeout,
 		MaxServerPingDelay: maxPingDelay,
-
-		// The log is used instead of the OnError callbacks of the client and of
-		// subscriptions. The library (v0.12.1) calls those while holding its
-		// locks if a refresh fails, which blocks handlers for good.
-		LogLevel:   centrifuge.LogLevelDebug,
-		LogHandler: c.onLog,
 	}
 	if opts.Dial != nil {
 		config.Proxy = func(*http.Request) (*url.URL, error) { return nil, nil }
@@ -133,7 +124,7 @@ func New(opts Options) (*Client, error) {
 	c.conn.OnConnected(func(centrifuge.ConnectedEvent) {
 		c.setState(connected, nil)
 		if c.opts.OnConnect != nil {
-			c.handle(c.opts.OnConnect)
+			c.call(c.opts.OnConnect)
 		}
 	})
 	c.conn.OnConnecting(func(e centrifuge.ConnectingEvent) {
@@ -144,8 +135,14 @@ func New(opts Options) (*Client, error) {
 		c.disconnected(Disconnect{Code: int(e.Code), Reason: e.Reason, Reconnecting: true})
 	})
 	c.conn.OnDisconnected(func(e centrifuge.DisconnectedEvent) {
-		c.setState(idle, fmt.Errorf("refused by the server: %s (code %d)", e.Reason, e.Code))
+		c.setState(idle, fmt.Errorf("refused by the server: %w", &centrifuge.Error{Code: e.Code, Message: e.Reason}))
 		c.disconnected(Disconnect{Code: int(e.Code), Reason: e.Reason})
+	})
+	c.conn.OnError(func(e centrifuge.ErrorEvent) {
+		c.mu.Lock()
+		c.lastErr = e.Error
+		c.mu.Unlock()
+		c.fail(e.Error)
 	})
 	return c, nil
 }
@@ -208,23 +205,8 @@ func (c *Client) Close() {
 		return
 	}
 	c.stop()
-	// The library (v0.12.1) reads its connection without a lock when it sends a
-	// subscribe command or a pong. So no subscribe command may be under way when
-	// Disconnect clears the connection. For a pong, or if the connection drops by
-	// itself, this cannot be done from here.
-	c.subs.Lock() // Later calls of subscribe see the closed state.
-	for _, sub := range c.conn.Subscriptions() {
-		_ = sub.Unsubscribe() // Waits for its subscribe command.
-	}
-	c.subs.Unlock()
 	_ = c.conn.Disconnect()
-	go func() {
-		// Wait for a running callback. The library would hold its lock while
-		// waiting for it, and deadlock if the callback calls Unsubscribe.
-		c.handling.Lock()
-		c.handling.Unlock()
-		c.conn.Close()
-	}()
+	go c.conn.Close() // It waits for a running handler.
 }
 
 // setState reports whether the state was set. A closed client stays closed.
@@ -246,37 +228,22 @@ func (c *Client) isClosed() bool {
 	return c.state == closed
 }
 
-// handle runs a handler or callback unless the client is closed.
-func (c *Client) handle(f func()) {
-	c.handling.Lock()
-	defer c.handling.Unlock()
+// call runs a handler or callback unless the client is closed. The library calls
+// from one goroutine, so they never overlap.
+func (c *Client) call(f func()) {
 	if !c.isClosed() {
 		f()
 	}
 }
 
-// onLog reports failed connection attempts. It runs on a goroutine of its own.
-func (c *Client) onLog(e centrifuge.LogEntry) {
-	switch e.Message {
-	case "error creating new transport", "error sending connect frame", "connect error":
-		err := errors.New(e.Fields["error"])
-		c.mu.Lock()
-		if c.state == connecting {
-			c.lastErr = err
-		}
-		c.mu.Unlock()
-		c.fail(err)
-	}
-}
-
 func (c *Client) disconnected(d Disconnect) {
 	if c.opts.OnDisconnect != nil {
-		c.handle(func() { c.opts.OnDisconnect(d) })
+		c.call(func() { c.opts.OnDisconnect(d) })
 	}
 }
 
 func (c *Client) fail(err error) {
 	if c.opts.OnError != nil {
-		c.handle(func() { c.opts.OnError(fmt.Errorf("ramzinex: %w", err)) })
+		c.call(func() { c.opts.OnError(fmt.Errorf("ramzinex: %w", err)) })
 	}
 }

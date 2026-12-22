@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"reflect"
 	"runtime"
 	"strconv"
@@ -17,6 +18,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/centrifugal/centrifuge-go"
 
 	"github.com/darhelm/go-ramzinex"
 )
@@ -240,9 +243,11 @@ func TestSubscriptionEndedByServer(t *testing.T) {
 	c, e := newClient(t, s.url())
 	must(t)(c.SubscribeOrderBook(11, func(ramzinex.OrderBook) {}))
 	conn := connect(t, c, s)
-	if err := receive(t, e.errors, "error"); !strings.Contains(err.Error(), "permission denied") {
+	var refusal *centrifuge.Error
+	if err := receive(t, e.errors, "error"); !errors.As(err, &refusal) || refusal.Code != 103 || !strings.Contains(err.Error(), "orderbook:11") {
 		t.Errorf("got %v", err)
 	}
+	none(t, e.errors, "second error for one refusal")
 	s.subscribe = nil
 	waitFor(t, func() bool { // The channel is free again.
 		_, err := c.SubscribeOrderBook(11, func(ramzinex.OrderBook) {})
@@ -251,11 +256,10 @@ func TestSubscriptionEndedByServer(t *testing.T) {
 	for receive(t, s.commands, "subscribe command").Subscribe == nil {
 	}
 	conn.send(`{"push":{"channel":"orderbook:11","unsubscribe":{"code":2000,"reason":"gone"}}}`)
-	for {
-		if err := receive(t, e.errors, "error"); strings.Contains(err.Error(), "gone") {
-			return
-		}
+	if err := receive(t, e.errors, "error"); !strings.Contains(err.Error(), "gone") {
+		t.Errorf("got %v", err)
 	}
+	none(t, e.errors, "second error")
 }
 
 func TestTemporaryRefusal(t *testing.T) {
@@ -272,15 +276,18 @@ func TestTemporaryRefusal(t *testing.T) {
 	must(t)(c.SubscribeOrderBook(11, func(b ramzinex.OrderBook) { books <- b }))
 	conn := connect(t, c, s)
 	receive(t, s.commands, "subscribe command")
+	var refusal *centrifuge.Error
+	if err := receive(t, e.errors, "error"); !errors.As(err, &refusal) || !refusal.Temporary || !strings.Contains(err.Error(), "orderbook:11") {
+		t.Errorf("got %v", err)
+	}
 	receive(t, s.commands, "second subscribe command")
 	conn.send(push("orderbook:11", bookData, 1))
 	receive(t, books, "order book")
 	none(t, e.errors, "error")
 }
 
-// If a subscription expires, centrifuge-go v0.12.1 reports the missing token
-// while holding the lock of the subscription, and so would block a handler that
-// calls Unsubscribe. The exchange has not sent an expiry so far.
+// The exchange has not sent an expiry so far. If it does, the missing token must
+// not block a handler that calls Unsubscribe.
 func TestExpiringSubscriptionDoesNotBlock(t *testing.T) {
 	t.Parallel() // The shortest expiry is one second.
 	s := newServer(t)
@@ -302,6 +309,32 @@ func TestExpiringSubscriptionDoesNotBlock(t *testing.T) {
 	conn.send(`{}`) // The connection still works.
 	for !reflect.DeepEqual(receive(t, s.commands, "pong"), command{}) {
 	}
+}
+
+func TestUnsubscribeInOnError(t *testing.T) {
+	t.Parallel()
+	s := newServer(t)
+	s.subscribe = func(string) string { return `"subscribe":{"expires":true,"ttl":1}` }
+	var sub atomic.Pointer[Subscription]
+	returned := make(chan error, 8)
+	c, err := New(Options{URL: s.url(), Dial: dialLoopback, OnError: func(err error) {
+		sub.Load().Unsubscribe()
+		returned <- err
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	sub.Store(must(t)(c.SubscribeOrderBook(11, func(ramzinex.OrderBook) {})))
+	conn := connect(t, c, s)
+	receive(t, s.commands, "subscribe command")
+	receive(t, returned, "end of OnError")
+	if cmd := receive(t, s.commands, "unsubscribe command"); cmd.Unsubscribe == nil {
+		t.Errorf("got %+v", cmd)
+	}
+	conn.send(`{}`) // The connection still works.
+	receive(t, s.commands, "pong")
+	none(t, returned, "second error")
 }
 
 func TestExpiringConnection(t *testing.T) {
@@ -371,13 +404,41 @@ func TestConnectTemporaryError(t *testing.T) {
 	none(t, e.disconnects, "OnDisconnect")
 }
 
+// After a connection is lost, Connect waits for the next one.
+func TestConnectWhileReconnecting(t *testing.T) {
+	s := newServer(t)
+	var down atomic.Bool
+	c, err := New(Options{URL: s.url(), Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if down.Load() {
+			return nil, errors.New("no network")
+		}
+		return dialLoopback(ctx, network, addr)
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	conn := connect(t, c, s)
+	down.Store(true)
+	_ = conn.ws.NetConn().Close()
+	waitFor(t, func() bool {
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+		defer cancel()
+		err := c.Connect(ctx)
+		return errors.Is(err, context.DeadlineExceeded) && strings.Contains(err.Error(), "no network")
+	})
+	down.Store(false)
+	connect(t, c, s)
+}
+
 func TestConnectRefused(t *testing.T) {
 	s := newServer(t)
 	s.connect = `"error":{"code":101,"message":"unauthorized"}`
 	c, _ := newClient(t, s.url())
 	ctx, cancel := context.WithTimeout(t.Context(), wait)
 	defer cancel()
-	if err := c.Connect(ctx); err == nil || ctx.Err() != nil || !strings.Contains(err.Error(), "unauthorized") {
+	var refusal *centrifuge.Error
+	if err := c.Connect(ctx); ctx.Err() != nil || !errors.As(err, &refusal) || refusal.Code != 101 || refusal.Message != "unauthorized" {
 		t.Errorf("got %v", err)
 	}
 }
@@ -426,8 +487,14 @@ func TestLatePing(t *testing.T) {
 	}
 }
 
+// TestMain sets a proxy that does not exist. net/http reads the environment only
+// once, and never uses a proxy for loopback addresses.
+func TestMain(m *testing.M) {
+	_ = os.Setenv("HTTP_PROXY", "http://127.0.0.1:2")
+	os.Exit(m.Run())
+}
+
 func TestDialIgnoresProxy(t *testing.T) {
-	t.Setenv("HTTP_PROXY", "http://127.0.0.1:2")
 	addrs := make(chan string, 8)
 	c, err := New(Options{URL: "ws://stream.example", Dial: func(_ context.Context, _, addr string) (net.Conn, error) {
 		addrs <- addr
@@ -568,26 +635,234 @@ func TestSubscribeInHandlerDuringClose(t *testing.T) {
 	}
 }
 
-// Unsubscribe may be called while a message waits for its turn.
-func TestUnsubscribeWithMessageWaiting(t *testing.T) {
+// A message that waits for its turn is dropped by Unsubscribe and by Close.
+func TestNoHandlerWhileMessageWaits(t *testing.T) {
+	run := func(name, data string, end func(*Client, *Subscription)) {
+		s := newServer(t)
+		inCallback, release := make(chan error, 8), make(chan struct{})
+		c, err := New(Options{URL: s.url(), Dial: dialLoopback, OnError: func(err error) { inCallback <- err; <-release }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		books := make(chan ramzinex.OrderBook, 1)
+		sub := must(t)(c.SubscribeOrderBook(11, func(b ramzinex.OrderBook) { books <- b }))
+		must(t)(c.SubscribeTrades(12, func([]ramzinex.Trade) {}))
+		conn := connect(t, c, s)
+		receive(t, s.commands, "subscribe command")
+		receive(t, s.commands, "subscribe command")
+		conn.send(`{"push":{"channel":"last-trades:12","unsubscribe":{"code":2000,"reason":"gone"}}}` + "\n" + push("orderbook:11", data, 1))
+		receive(t, inCallback, "OnError")
+		time.Sleep(30 * time.Millisecond) // Until the message waits.
+		end(c, sub)
+		close(release)
+		none(t, books, "order book after "+name)
+		none(t, inCallback, "error after "+name)
+		c.Close()
+	}
+	for _, data := range []string{bookData, `{}`} { // Readable and not.
+		run("Unsubscribe", data, func(_ *Client, sub *Subscription) { sub.Unsubscribe() })
+		run("Close", data, func(c *Client, _ *Subscription) { c.Close() })
+	}
+}
+
+func TestSubscribeAfterClose(t *testing.T) {
+	for range 50 { // The library is closed in the background.
+		c, err := New(Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Close()
+		if _, err := c.SubscribeTrades(11, func([]ramzinex.Trade) {}); !errors.Is(err, ErrClosed) {
+			t.Fatalf("got %v", err)
+		}
+	}
+	// As if Close was called while SubscribeTrades runs.
+	c, _ := newClient(t, "ws://127.0.0.1:1")
+	c.conn.Close()
+	if _, err := c.SubscribeTrades(11, func([]ramzinex.Trade) {}); !errors.Is(err, ErrClosed) {
+		t.Errorf("got %v", err)
+	}
+}
+
+// All callbacks and handlers of a client run one at a time.
+func TestCallbacksDoNotOverlap(t *testing.T) {
 	s := newServer(t)
-	inCallback, release := make(chan struct{}), make(chan struct{})
-	c, err := New(Options{URL: s.url(), Dial: dialLoopback, OnError: func(error) { close(inCallback); <-release }})
+	var running atomic.Int32
+	var count int // Without a lock: the race detector checks the promise.
+	calls := make(chan string, 1024)
+	call := func(name string) {
+		if running.Add(1) != 1 {
+			t.Error("callbacks overlap")
+		}
+		count++
+		time.Sleep(time.Millisecond)
+		running.Add(-1)
+		calls <- name
+	}
+	dials := 0
+	c, err := New(Options{
+		URL: s.url(),
+		Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if dials++; dials%2 == 1 {
+				return nil, errors.New("no network")
+			}
+			return dialLoopback(ctx, network, addr)
+		},
+		OnConnect:    func() { call("connect") },
+		OnDisconnect: func(Disconnect) { call("disconnect") },
+		OnError:      func(error) { call("error") },
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	books := make(chan ramzinex.OrderBook, 1)
-	sub := must(t)(c.SubscribeOrderBook(11, func(b ramzinex.OrderBook) { books <- b }))
+	must(t)(c.SubscribeOrderBook(11, func(ramzinex.OrderBook) { call("book") }))
+	must(t)(c.SubscribeTrades(11, func([]ramzinex.Trade) { call("trades") }))
+	conn := connect(t, c, s)
+	seen := map[string]int{}
+	for round := range 2 {
+		receive(t, s.commands, "subscribe command")
+		receive(t, s.commands, "subscribe command")
+		for i := range 10 {
+			conn.send(push("orderbook:11", bookData, i+1) + "\n" + push("last-trades:11", tradesData, i+1) + "\n" + push("last-trades:11", `{}`, i+1))
+		}
+		for i := 0; i < 30; {
+			name := receive(t, calls, "call")
+			seen[name]++
+			if name == "book" || name == "trades" || name == "error" {
+				i++
+			}
+		}
+		if round == 0 {
+			_ = conn.ws.NetConn().Close()
+			conn = receive(t, s.conns, "second connection")
+		}
+	}
+	for name, least := range map[string]int{"connect": 1, "disconnect": 1, "error": 20, "book": 19, "trades": 19} {
+		if seen[name] < least {
+			t.Errorf("%s: %d calls, want at least %d", name, seen[name], least)
+		}
+	}
+}
+
+// The connection may drop while subscribe commands and pongs are sent.
+func TestDropDuringTraffic(t *testing.T) {
+	s := newServer(t)
+	c, e := newClient(t, s.url())
+	go func() {
+		for {
+			select {
+			case <-e.connects:
+			case <-e.disconnects:
+			case <-e.errors:
+			case <-t.Context().Done():
+				return
+			}
+		}
+	}()
+	books := make(chan ramzinex.OrderBook, 1024)
+	must(t)(c.SubscribeOrderBook(1000, func(b ramzinex.OrderBook) { books <- b }))
+	conn := connect(t, c, s)
+	for round := range 4 {
+		var wg sync.WaitGroup
+		for i := range 8 {
+			wg.Go(func() {
+				sub, err := c.SubscribeTrades(int64(round*8+i+1), func([]ramzinex.Trade) {})
+				if err != nil {
+					t.Error(err)
+				} else if i%2 == 0 {
+					sub.Unsubscribe()
+				}
+			})
+		}
+		wg.Go(func() {
+			for range 5 {
+				conn.send(`{}`)
+			}
+			_ = conn.ws.NetConn().Close()
+		})
+		wg.Wait()
+		conn = receive(t, s.conns, "new connection")
+	}
+	// The first subscription has survived.
+	waitFor(t, func() bool {
+		conn.send(push("orderbook:1000", bookData, 1))
+		return len(books) > 0
+	})
+}
+
+type closeRecorder struct {
+	net.Conn
+	closed *atomic.Bool
+}
+
+func (c closeRecorder) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
+// The connection is closed when Close returns, even if a handler is running, so
+// that a program can exit right after it.
+func TestCloseEndsConnection(t *testing.T) {
+	s := newServer(t)
+	var closed atomic.Bool
+	inHandler, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	c, err := New(Options{URL: s.url(), Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dialLoopback(ctx, network, addr)
+		return closeRecorder{conn, &closed}, err
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	must(t)(c.SubscribeOrderBook(11, func(ramzinex.OrderBook) { close(inHandler); <-release }))
 	conn := connect(t, c, s)
 	receive(t, s.commands, "subscribe command")
-	go c.fail(errors.New("busy")) // As for a failed connection attempt.
-	receive(t, inCallback, "OnError")
 	conn.send(push("orderbook:11", bookData, 1))
-	time.Sleep(30 * time.Millisecond) // Until the message waits.
-	sub.Unsubscribe()
-	close(release)
-	none(t, books, "order book after Unsubscribe")
+	receive(t, inHandler, "order book")
+	c.Close()
+	if !closed.Load() {
+		t.Error("the connection is still open")
+	}
+}
+
+// The reason for a failed dial reaches both OnError and the caller of Connect.
+func TestDialError(t *testing.T) {
+	failed := make(chan error, 64)
+	c, err := New(Options{
+		URL:     "ws://127.0.0.1:1",
+		Dial:    func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("no network") },
+		OnError: func(err error) { failed <- err },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	result := make(chan error, 1)
+	go func() { result <- c.Connect(ctx) }()
+	var cause centrifuge.TransportError
+	if err := receive(t, failed, "OnError"); !errors.As(err, &cause) || !strings.Contains(err.Error(), "no network") {
+		t.Errorf("OnError got %v", err)
+	}
+	cancel()
+	if err := receive(t, result, "result of Connect"); !errors.As(err, &cause) || !errors.Is(err, context.Canceled) {
+		t.Errorf("Connect returned %v", err)
+	}
+}
+
+// The handshake may take longer than a second.
+func TestSlowHandshake(t *testing.T) {
+	t.Parallel()
+	real := newServer(t)
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(1200 * time.Millisecond)
+		real.serve(w, r)
+	}))
+	defer s.Close()
+	c, e := newClient(t, "ws"+strings.TrimPrefix(s.URL, "http"))
+	connect(t, c, real)
+	none(t, e.errors, "error")
 }
 
 func TestFormattingHidesPassword(t *testing.T) {
@@ -623,23 +898,23 @@ func TestFormattingHidesPassword(t *testing.T) {
 	}
 }
 
-// The library must not be closed while a callback that calls into it is running:
-// it would wait for the callback while holding the lock the callback needs.
+// Close must not block a callback that is running, nor wait for it.
 func TestCloseWhileCallbackRuns(t *testing.T) {
 	before := connectionGoroutines()
 	s := newServer(t)
 	inCallback, closed, returned := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	var c *Client
+	var sub *Subscription
 	c, err := New(Options{URL: s.url(), Dial: dialLoopback, OnDisconnect: func(Disconnect) {
 		close(inCallback)
 		<-closed
-		time.Sleep(20 * time.Millisecond)
-		_ = c.conn.State() // As in a call to Unsubscribe that began before Close.
+		time.Sleep(20 * time.Millisecond) // Until the library is closing too.
+		sub.Unsubscribe()
 		close(returned)
 	}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	sub = must(t)(c.SubscribeOrderBook(11, func(ramzinex.OrderBook) {}))
 	connect(t, c, s).close(3500, "refused")
 	receive(t, inCallback, "OnDisconnect")
 	c.Close() // Does not wait for the callback.
@@ -659,14 +934,17 @@ func TestNoCallbackAfterClose(t *testing.T) {
 }
 
 func TestCloseUnused(t *testing.T) {
-	before := connectionGoroutines()
-	c, err := New(Options{})
-	if err != nil {
-		t.Fatal(err)
+	const n = 20
+	for range n {
+		c, err := New(Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Close()
+		c.Close()
 	}
-	c.Close()
-	c.Close()
-	waitFor(t, func() bool { return connectionGoroutines() <= before })
+	// More would be left if clients kept theirs. Other tests may leave a few.
+	waitFor(t, func() bool { return connectionGoroutines() < n })
 }
 
 func TestCloseWhileConnecting(t *testing.T) {
