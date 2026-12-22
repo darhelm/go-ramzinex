@@ -193,7 +193,7 @@ func redactSecret(body []byte, secret string) []byte {
 			i++
 			continue
 		}
-		out = append(append(out, body[kept:i]...), "[redacted]"...)
+		out = append(append(out, body[kept:i]...), redactedText...)
 		i += n
 		kept = i
 	}

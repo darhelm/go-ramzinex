@@ -84,6 +84,8 @@ func TestNewClientBadOptions(t *testing.T) {
 		"key with a zero byte":  {APIKey: testKey + "\x00", APISecret: testSecret},
 		"key with DEL":          {APIKey: testKey + "\x7f", APISecret: testSecret},
 		"key is not ASCII":      {APIKey: testKey + "é", APISecret: testSecret},
+		"redacted key":          {APIKey: "[redacted]", APISecret: testSecret},
+		"redacted secret":       {APIKey: testKey, APISecret: "[redacted]"},
 		"user agent":            {UserAgent: "a\nb"},
 		"negative timeout":      {Timeout: -1},
 	} {

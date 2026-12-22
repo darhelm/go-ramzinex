@@ -32,7 +32,11 @@ func (o Options) String() string {
 }
 
 // MarshalJSON writes the options without the credentials and HTTPClient. Reading
-// options from JSON is not affected.
+// options from JSON is not affected, but [NewClient] refuses a credential that was
+// written by this method.
+//
+// A struct that embeds Options inherits this method, so its own fields are not
+// written. Use a named field instead.
 func (o Options) MarshalJSON() ([]byte, error) {
 	o = o.redacted()
 	return json.Marshal(struct {
@@ -63,11 +67,13 @@ func (c *Client) Format(s fmt.State, _ rune) { _, _ = io.WriteString(s, c.String
 // LogValue returns [Client.String] for package log/slog.
 func (c *Client) LogValue() slog.Value { return slog.StringValue(c.String()) }
 
+const redactedText = "[redacted]"
+
 func hide(secret string) string {
 	if secret == "" {
 		return ""
 	}
-	return "[redacted]"
+	return redactedText
 }
 
 func hidePassword(raw string) string {
@@ -79,7 +85,7 @@ func hidePassword(raw string) string {
 		return "[invalid URL]"
 	}
 	if u.RawQuery != "" {
-		u.RawQuery = "[redacted]"
+		u.RawQuery = redactedText
 	}
 	return u.Redacted()
 }

@@ -84,8 +84,11 @@ func NewClient(opts Options) (*Client, error) {
 	if (opts.APIKey == "") != (opts.APISecret == "") {
 		return nil, errors.New("ramzinex: APIKey and APISecret must be set together")
 	}
-	if !isToken(opts.APIKey) || !isToken(opts.APISecret) {
+	if !isHeaderSafe(opts.APIKey) || !isHeaderSafe(opts.APISecret) {
 		return nil, errors.New("ramzinex: APIKey or APISecret contains a space, a line break or another invalid character")
+	}
+	if opts.APIKey == redactedText || opts.APISecret == redactedText {
+		return nil, errors.New("ramzinex: APIKey or APISecret is the placeholder of options that were written as JSON")
 	}
 	if strings.ContainsFunc(opts.UserAgent, unicode.IsControl) {
 		return nil, errors.New("ramzinex: UserAgent contains a control character")
@@ -131,9 +134,9 @@ func NewClient(opts Options) (*Client, error) {
 	return c, nil
 }
 
-// isToken reports whether s can be sent in a header: a request that cannot be
+// isHeaderSafe reports whether s can be sent in a header: a request that cannot be
 // sent must not look like one with an unknown outcome.
-func isToken(s string) bool {
+func isHeaderSafe(s string) bool {
 	return !strings.ContainsFunc(s, func(r rune) bool { return r <= ' ' || r > '~' })
 }
 
