@@ -391,9 +391,10 @@ func TestNoRestartAfterUnsubscribe(t *testing.T) {
 func TestRestartFails(t *testing.T) {
 	c, e := newClient(t, "ws://127.0.0.1:1")
 	sub := must(t)(c.SubscribeOrderBook(11, func(ramzinex.OrderBook) {}))
-	c.conn().Close()
+	must(t)(c.SubscribeOrderBook(12, func(ramzinex.OrderBook) {}))
+	sub.channel = "orderbook:12" // As if someone else had taken the channel meanwhile.
 	sub.restart(func([]byte) {})
-	if err := receive(t, e.errors, "error"); !strings.Contains(err.Error(), "orderbook:11") {
+	if err := receive(t, e.errors, "error"); !strings.Contains(err.Error(), "subscribe to orderbook:12") {
 		t.Errorf("got %v", err)
 	}
 }
